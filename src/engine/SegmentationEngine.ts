@@ -7,21 +7,88 @@ export interface MaskResult {
   engine: 'mediapipe-gpu' | 'mediapipe-cpu' | 'fallback';
 }
 
+export interface PolarityCalibration {
+  calibrated: boolean;
+  personMaskIndex: number;
+  invertMask: boolean;
+}
+
+export function determineMaskPolarity(
+  labels: string[],
+  maskCount: number,
+  floats?: Float32Array,
+  width = 0,
+  height = 0,
+): PolarityCalibration {
+  if (labels.length > 0) {
+    const personIdx = labels.findIndex((l) => /person|selfie|foreground|human/i.test(l));
+    const bgIdx = labels.findIndex((l) => /background|bg/i.test(l));
+
+    if (personIdx >= 0 && personIdx < maskCount) {
+      return { calibrated: true, personMaskIndex: personIdx, invertMask: false };
+    }
+    if (personIdx < 0 && bgIdx >= 0 && bgIdx < maskCount && maskCount === 1) {
+      return { calibrated: true, personMaskIndex: bgIdx, invertMask: true };
+    }
+    if (personIdx < 0 && bgIdx >= 0 && maskCount === 2) {
+      return { calibrated: true, personMaskIndex: bgIdx === 0 ? 1 : 0, invertMask: false };
+    }
+  }
+
+  if (!floats || floats.length === 0 || width <= 0 || height <= 0) {
+    return { calibrated: false, personMaskIndex: 0, invertMask: false };
+  }
+
+  let min = Infinity;
+  let max = -Infinity;
+  for (let i = 0; i < floats.length; i++) {
+    const val = floats[i];
+    if (val < min) min = val;
+    if (val > max) max = val;
+  }
+
+  // Never latch invertMask on a flat, black, or unready initial frame
+  if (max - min <= 0.20) {
+    return { calibrated: false, personMaskIndex: 0, invertMask: false };
+  }
+
+  const topLeft = floats[Math.floor(height * 0.06) * width + Math.floor(width * 0.06)] ?? 0;
+  const topRight = floats[Math.floor(height * 0.06) * width + Math.floor(width * 0.94)] ?? 0;
+  const center = floats[Math.floor(height * 0.6) * width + Math.floor(width * 0.5)] ?? 0;
+  const cornerAvg = (topLeft + topRight) * 0.5;
+
+  return {
+    calibrated: true,
+    personMaskIndex: 0,
+    invertMask: cornerAvg > center + 0.15,
+  };
+}
+
+function isSourceReady(source: HTMLVideoElement | HTMLCanvasElement): boolean {
+  if (typeof HTMLVideoElement !== 'undefined' && source instanceof HTMLVideoElement) {
+    return source.readyState >= 2 && source.videoWidth > 0 && source.videoHeight > 0;
+  }
+  return source.width > 0 && source.height > 0;
+}
+
 /**
  * Real-time person segmentation engine powered by MediaPipe Tasks Vision
  * running locally from /mediapipe/wasm and /models/selfie_segmenter_landscape.tflite.
- * Automatically falls back to CPU delegate or a lightweight edge-aware portrait matte
+ * Automatically falls back to CPU delegate or a lightweight portrait matte
  * if WebGL/WASM is unavailable.
  */
 export class SegmentationEngine {
   private segmenter: ImageSegmenter | null = null;
   private engineMode: MaskResult['engine'] = 'fallback';
   private initPromise: Promise<void> | null = null;
+
+  private calibrated = false;
   private invertMask: boolean | null = null;
   private personMaskIndex = 0;
   private lastTimestampMs = 0;
+  private maxSegmenterTimestampMs = 0;
 
-  // Reusable buffers to avoid GC pressure at 60fps
+  // Reusable buffers to avoid GC pressure at 30–60fps
   private outBuffer: Uint8Array = new Uint8Array(256 * 144);
   private fallbackCanvas: HTMLCanvasElement | null = null;
   private fallbackCtx: CanvasRenderingContext2D | null = null;
@@ -35,15 +102,14 @@ export class SegmentationEngine {
 
     this.initPromise = (async () => {
       try {
-        const base = import.meta.env.BASE_URL.endsWith('/')
-          ? import.meta.env.BASE_URL
-          : `${import.meta.env.BASE_URL}/`;
+        const rawBase = import.meta.env.BASE_URL || '/';
+        const base = rawBase.endsWith('/') ? rawBase : `${rawBase}/`;
         const wasmRoot = `${base}mediapipe/wasm`;
         const modelPath = `${base}models/selfie_segmenter_landscape.tflite`;
 
         const vision = await FilesetResolver.forVisionTasks(wasmRoot);
 
-        // Try GPU delegate first for 60fps real-time speed
+        // Try GPU delegate first for real-time performance
         try {
           this.segmenter = await ImageSegmenter.createFromOptions(vision, {
             baseOptions: {
@@ -69,15 +135,7 @@ export class SegmentationEngine {
           this.engineMode = 'mediapipe-cpu';
         }
 
-        // Inspect model labels to determine which confidence mask channel is foreground person
-        const labels = this.segmenter.getLabels?.() ?? [];
-        const personIdx = labels.findIndex((l) =>
-          /person|selfie|foreground|human/i.test(l),
-        );
-        if (personIdx >= 0) {
-          this.personMaskIndex = personIdx;
-          this.invertMask = false;
-        }
+        this.reset();
       } catch (err) {
         console.warn('[SegmentationEngine] Falling back to heuristic matte:', err);
         this.segmenter = null;
@@ -88,19 +146,45 @@ export class SegmentationEngine {
     return this.initPromise;
   }
 
+  /**
+   * Clears calibration and timestamp tracking when switching cameras or restarting streams.
+   */
+  public reset(): void {
+    this.calibrated = false;
+    this.invertMask = null;
+    this.personMaskIndex = 0;
+    this.lastTimestampMs = 0;
+  }
+
   public segment(
     source: HTMLVideoElement | HTMLCanvasElement,
     timestampMs: number,
   ): MaskResult | null {
+    if (!isSourceReady(source)) {
+      return null;
+    }
+
     // Strictly monotonic timestamp required by MediaPipe VIDEO mode
-    const safeTs = Math.max(this.lastTimestampMs + 1, Math.floor(timestampMs));
-    this.lastTimestampMs = safeTs;
+    const candidateTs = Math.max(this.lastTimestampMs + 1, Math.floor(timestampMs));
+    this.lastTimestampMs = candidateTs;
+    const safeTs = Math.max(this.maxSegmenterTimestampMs + 1, candidateTs);
+    this.maxSegmenterTimestampMs = safeTs;
 
     if (this.segmenter) {
       try {
         const result = this.segmenter.segmentForVideo(source, safeTs);
         const masks = result.confidenceMasks;
         if (masks && masks.length > 0) {
+          const labels = this.segmenter.getLabels?.() ?? [];
+          if (!this.calibrated) {
+            const labelCheck = determineMaskPolarity(labels, masks.length);
+            if (labelCheck.calibrated) {
+              this.personMaskIndex = labelCheck.personMaskIndex;
+              this.invertMask = labelCheck.invertMask;
+              this.calibrated = true;
+            }
+          }
+
           const idx = Math.min(this.personMaskIndex, masks.length - 1);
           const mask = masks[idx];
           const w = mask.width;
@@ -112,14 +196,14 @@ export class SegmentationEngine {
             this.outBuffer = new Uint8Array(len);
           }
 
-          // Auto-calibrate mask polarity once on first frame if labels were unspecified
-          if (this.invertMask === null) {
-            const topLeft = floats[Math.floor(h * 0.06) * w + Math.floor(w * 0.06)] ?? 0;
-            const topRight = floats[Math.floor(h * 0.06) * w + Math.floor(w * 0.94)] ?? 0;
-            const center = floats[Math.floor(h * 0.6) * w + Math.floor(w * 0.5)] ?? 0;
-            const cornerAvg = (topLeft + topRight) * 0.5;
-            // Corners should be background (0), lower-center should be person (1)
-            this.invertMask = cornerAvg > center + 0.15;
+          // Variance-guarded heuristic calibration only when model labels do not clarify polarity
+          if (!this.calibrated && len > 0) {
+            const heuristicCheck = determineMaskPolarity(labels, masks.length, floats, w, h);
+            if (heuristicCheck.calibrated) {
+              this.personMaskIndex = heuristicCheck.personMaskIndex;
+              this.invertMask = heuristicCheck.invertMask;
+              this.calibrated = true;
+            }
           }
 
           const invert = Boolean(this.invertMask);
@@ -149,9 +233,7 @@ export class SegmentationEngine {
    * Lightweight edge-aware background-difference / portrait matte fallback
    * used only if MediaPipe WASM cannot initialize in the host browser.
    */
-  private segmentFallback(
-    source: HTMLVideoElement | HTMLCanvasElement,
-  ): MaskResult {
+  private segmentFallback(source: HTMLVideoElement | HTMLCanvasElement): MaskResult {
     const w = 160;
     const h = 90;
     if (!this.fallbackCanvas) {
@@ -162,11 +244,18 @@ export class SegmentationEngine {
         willReadFrequently: true,
       });
     }
-    const ctx = this.fallbackCtx!;
+    const ctx = this.fallbackCtx;
+    if (!ctx) {
+      if (this.outBuffer.length !== w * h) {
+        this.outBuffer = new Uint8Array(w * h);
+      }
+      this.outBuffer.fill(255);
+      return { data: this.outBuffer, width: w, height: h, engine: 'fallback' };
+    }
+
     ctx.drawImage(source, 0, 0, w, h);
     const img = ctx.getImageData(0, 0, w, h).data;
 
-    // Estimate room background color from top corners
     const samplePixel = (px: number, py: number) => {
       const idx = (py * w + px) * 4;
       return [img[idx], img[idx + 1], img[idx + 2]];
@@ -191,7 +280,6 @@ export class SegmentationEngine {
         const db = img[idx + 2] - bgB;
         const dist = Math.sqrt(dr * dr + dg * dg + db * db) / 255;
 
-        // Soft portrait spatial prior (head + shoulders ellipse)
         const dx = (nx - 0.5) / 0.34;
         const dy = (ny - 0.62) / 0.52;
         const prior = Math.max(0, 1 - (dx * dx + dy * dy));
@@ -207,5 +295,7 @@ export class SegmentationEngine {
     this.segmenter?.close();
     this.segmenter = null;
     this.initPromise = null;
+    this.maxSegmenterTimestampMs = 0;
+    this.reset();
   }
 }

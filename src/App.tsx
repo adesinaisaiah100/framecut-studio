@@ -1,1014 +1,1341 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { InspectorPanel } from './components/InspectorPanel';
-import { SettingsModal } from './components/SettingsModal';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import { BackgroundPopover } from './components/BackgroundPopover';
+import { FloatingDock, type DockOpenMenu } from './components/FloatingDock';
 import { StageCanvas } from './components/StageCanvas';
-import { TakesLibraryModal } from './components/TakesLibraryModal';
 import { TopBar } from './components/TopBar';
-import { TransportDock } from './components/TransportDock';
 import { AudioMixer } from './engine/AudioMixer';
-import { DemoFeedController } from './engine/DemoFeed';
-import { SegmentationEngine, type MaskResult } from './engine/SegmentationEngine';
-import { synthesizeStudioBackground } from './engine/StudioSceneGenerator';
-import { deleteTake, loadAllTakes, saveTake } from './engine/TakesStorage';
+import {
+  clearGeminiApiKey,
+  generateSceneMatchedBackground,
+  loadGeminiApiKey,
+  revokeBackgroundPlate,
+  saveGeminiApiKey,
+} from './engine/GeminiBackgroundService';
+import {
+  getPreferredOutputFormat,
+  RecorderController,
+} from './engine/RecorderController';
+import { SegmentationEngine } from './engine/SegmentationEngine';
 import { WebGLCompositor } from './engine/WebGLCompositor';
 import {
-  DEFAULT_BLEND_SETTINGS,
-  PRESET_BACKGROUNDS,
-  type AIProviderConfig,
-  type AmbientLightSample,
-  type AspectPreset,
-  type AudioSettings,
-  type BackgroundItem,
-  type BlendSettings,
+  DEFAULT_DEPTH_BLUR,
+  DEFAULT_NATURAL_BLEND,
+  getResolutionConfig,
+  type AudioCaptureStatus,
+  type BackgroundMode,
+  type BackgroundPlate,
   type CaptureMode,
-  type ChapterMarker,
-  type CropRect,
-  type PresenterLayout,
+  type GeminiImageModel,
+  type MediaDeviceSummary,
+  type PermissionStateStatus,
+  type PipCorner,
   type RecordedTake,
-  type RecordingSettings,
-  type TeleprompterSettings,
+  type ResolutionPreset,
 } from './types/studio';
-import {
-  computeCropForAspect,
-  getOutputDimensions,
-  getStageDimensions,
-} from './utils/framing';
 
-const AI_CONFIG_KEY = 'framecut-ai-provider-v1';
+const PIP_CORNERS: PipCorner[] = [
+  'bottom-right',
+  'bottom-left',
+  'top-left',
+  'top-right',
+];
 
-const DEFAULT_SCRIPT = `Welcome to FrameCut Studio — your all-in-one creator production suite.
+function isVideoReady(video: HTMLVideoElement | null): boolean {
+  return Boolean(
+    video &&
+      video.readyState >= 2 &&
+      video.videoWidth > 0 &&
+      video.videoHeight > 0,
+  );
+}
 
-Notice how the background blends naturally around hair and shoulders without any harsh sticker outline.
-
-That's our real-time WebGL2 light-wrap and ambient color matching engine automatically harmonizing your lighting with the virtual studio set.
-
-Switch between Full Screen, Screen + Cutout Presenter, or 9:16 Reels framing anytime — and export crisp H.264 MP4s in one click.`;
-
-function loadSavedAIConfig(): AIProviderConfig {
-  try {
-    const raw = localStorage.getItem(AI_CONFIG_KEY);
-    if (raw) {
-      return {
-        provider: 'studio',
-        apiKey: '',
-        customEndpoint: '',
-        customModel: '',
-        ...JSON.parse(raw),
-      };
+function stopMediaStream(stream: MediaStream | null): void {
+  if (!stream) return;
+  stream.getTracks().forEach((track) => {
+    try {
+      track.stop();
+    } catch {
+      // Ignore already-stopped track errors
     }
-  } catch {
-    // ignore storage errors
+  });
+}
+
+function classifyMediaError(err: unknown): {
+  status: PermissionStateStatus;
+  message: string;
+} {
+  const name = err instanceof DOMException || err instanceof Error ? err.name : '';
+  const msg = err instanceof Error ? err.message : '';
+
+  if (
+    name === 'NotAllowedError' ||
+    name === 'PermissionDeniedError' ||
+    name === 'SecurityError'
+  ) {
+    return {
+      status: 'denied',
+      message: 'Camera access was blocked by the browser.',
+    };
+  }
+  if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+    return {
+      status: 'no-device',
+      message: 'No camera device was detected.',
+    };
+  }
+  if (
+    name === 'NotReadableError' ||
+    name === 'TrackStartError' ||
+    name === 'AbortError'
+  ) {
+    return {
+      status: 'busy',
+      message: 'Camera is currently in use by another application.',
+    };
   }
   return {
-    provider: 'studio',
-    apiKey: '',
-    customEndpoint: '',
-    customModel: '',
+    status: 'error',
+    message: msg || 'Unable to access camera hardware.',
   };
 }
 
 export default function App() {
-  // Modes & framing
-  const [captureMode, setCaptureMode] = useState<CaptureMode>('camera');
-  const [aspectPreset, setAspectPreset] = useState<AspectPreset>('16:9');
-  const [cropRect, setCropRect] = useState<CropRect>({ x: 0, y: 0, w: 1, h: 1 });
-  const [presenterLayout, setPresenterLayout] = useState<PresenterLayout>({
-    x: 0.82,
-    y: 0.72,
-    scale: 0.44,
-    shape: 'silhouette',
-    shadow: true,
-  });
-
-  // Backgrounds & Natural Blend Engine
-  const [backgrounds, setBackgrounds] = useState<BackgroundItem[]>(PRESET_BACKGROUNDS);
-  const [activeBgId, setActiveBgId] = useState<string>('preset-loft');
-  const [blend, setBlend] = useState<BlendSettings>({
-    ...DEFAULT_BLEND_SETTINGS,
-    ...PRESET_BACKGROUNDS[0].recommendedBlend,
-  });
-  const [ambientLight, setAmbientLight] = useState<AmbientLightSample>({
-    r: 0.56,
-    g: 0.51,
-    b: 0.44,
-    luma: 0.52,
-    kelvin: 4400,
-  });
-
-  // Compare wiper
-  const [compareSplit, setCompareSplit] = useState<number | null>(null);
-
-  // Sources
-  const [isLiveCamera, setIsLiveCamera] = useState(false);
-  const [isScreenShared, setIsScreenShared] = useState(false);
-  const [segEngineLabel, setSegEngineLabel] = useState('Loading AI Matte…');
-
-  // Audio
-  const [audioSettings, setAudioSettings] = useState<AudioSettings>({
-    muted: false,
-    gain: 1.0,
-    voicePolish: true,
-    includeSystemAudio: true,
-    selectedDeviceId: '',
-  });
-  const [audioDevices, setAudioDevices] = useState<MediaDeviceInfo[]>([]);
-  const [audioLevel, setAudioLevel] = useState(0);
-
-  // Recording
-  const [recordingSettings, setRecordingSettings] = useState<RecordingSettings>({
-    resolution: '720p',
-    fps: 30,
-    countdownSeconds: 3,
-    mirrorCamera: false,
-    bitrateMbps: 12,
-  });
-  const [isRecording, setIsRecording] = useState(false);
-  const [isPaused, setIsPaused] = useState(false);
-  const [countdownValue, setCountdownValue] = useState<number | null>(null);
-  const [elapsedSec, setElapsedSec] = useState(0);
-
-  // Teleprompter
-  const [teleprompter, setTeleprompter] = useState<TeleprompterSettings>({
-    enabled: false,
-    playing: false,
-    speed: 32,
-    fontSize: 22,
-    opacity: 0.72,
-    script: DEFAULT_SCRIPT,
-  });
-
-  // AI Generation & Modals
-  const [aiConfig, setAiConfig] = useState<AIProviderConfig>(loadSavedAIConfig);
-  const [isGeneratingAI, setIsGeneratingAI] = useState(false);
-  const [aiError, setAiError] = useState<string | null>(null);
-  const [takes, setTakes] = useState<RecordedTake[]>([]);
-  const [showTakesModal, setShowTakesModal] = useState(false);
-  const [showSettingsModal, setShowSettingsModal] = useState(false);
-  const [ffmpegStatus, setFfmpegStatus] = useState({ available: false, version: '' });
-  const [toast, setToast] = useState<string | null>(null);
-
-  // Imperative refs for real-time 60fps loop
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const recordCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const camVideoRef = useRef<HTMLVideoElement | null>(null);
+  const cameraVideoRef = useRef<HTMLVideoElement | null>(null);
   const screenVideoRef = useRef<HTMLVideoElement | null>(null);
-  const bgMediaRef = useRef<HTMLImageElement | HTMLVideoElement | null>(null);
+  const bgTriggerRef = useRef<HTMLButtonElement | null>(null);
 
   const compositorRef = useRef<WebGLCompositor | null>(null);
-  const segEngineRef = useRef<SegmentationEngine | null>(null);
-  const demoFeedRef = useRef<DemoFeedController | null>(null);
+  const segmenterRef = useRef<SegmentationEngine | null>(null);
   const audioMixerRef = useRef<AudioMixer | null>(null);
-  const lastMaskRef = useRef<MaskResult | null>(null);
+  const recorderRef = useRef<RecorderController | null>(null);
 
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const recordedChunksRef = useRef<Blob[]>([]);
-  const recStartMsRef = useRef(0);
-  const recPausedAccumMsRef = useRef(0);
-  const recPauseStartMsRef = useRef(0);
-  const activeMarkersRef = useRef<ChapterMarker[]>([]);
-  const camStreamRef = useRef<MediaStream | null>(null);
+  const cameraStreamRef = useRef<MediaStream | null>(null);
+  const micStreamRef = useRef<MediaStream | null>(null);
   const screenStreamRef = useRef<MediaStream | null>(null);
+  const aiAbortRef = useRef<AbortController | null>(null);
+  const countdownTimersRef = useRef<number[]>([]);
+  const mountedRef = useRef(true);
 
-  const activeBackground = useMemo(
-    () => backgrounds.find((b) => b.id === activeBgId) ?? null,
-    [backgrounds, activeBgId],
+  const [captureMode, setCaptureMode] = useState<CaptureMode>('camera');
+  const [resolution, setResolution] = useState<ResolutionPreset>('1080p');
+  const [pipCorner, setPipCorner] = useState<PipCorner>('bottom-right');
+
+  const [cameraPermission, setCameraPermission] =
+    useState<PermissionStateStatus>('checking');
+  const [cameraEnabled, setCameraEnabled] = useState<boolean>(true);
+  const [hasLiveCamera, setHasLiveCamera] = useState<boolean>(false);
+  const [cameraError, setCameraError] = useState<string | null>(null);
+
+  const [screenShared, setScreenShared] = useState<boolean>(false);
+  const [screenError, setScreenError] = useState<string | null>(null);
+
+  const [audioDevices, setAudioDevices] = useState<MediaDeviceSummary[]>([]);
+  const [videoDevices, setVideoDevices] = useState<MediaDeviceSummary[]>([]);
+  const [selectedAudioId, setSelectedAudioId] = useState<string>('');
+  const [selectedVideoId, setSelectedVideoId] = useState<string>('');
+
+  const [micMuted, setMicMuted] = useState<boolean>(false);
+  const [noiseFilterEnabled, setNoiseFilterEnabled] = useState<boolean>(true);
+  const [mirrorPreview, setMirrorPreview] = useState<boolean>(true);
+  const [micLevel, setMicLevel] = useState<number>(0);
+  const [audioStatus, setAudioStatus] = useState<AudioCaptureStatus>({
+    micActive: false,
+    micMuted: false,
+    systemAudioActive: false,
+  });
+
+  const [bgMode, setBgMode] = useState<BackgroundMode>('off');
+  const [blurStrength, setBlurStrength] = useState<number>(0.65);
+  const [naturalBlend, setNaturalBlend] = useState<number>(DEFAULT_NATURAL_BLEND);
+  const [depthBlur, setDepthBlur] = useState<number>(DEFAULT_DEPTH_BLUR);
+
+  const [aiPrompt, setAiPrompt] = useState<string>('');
+  const [aiModel, setAiModel] = useState<GeminiImageModel>('gemini-nano-banana-3');
+  const [apiKey, setApiKey] = useState<string>(() => loadGeminiApiKey());
+  const [isGeneratingAi, setIsGeneratingAi] = useState<boolean>(false);
+  const [aiError, setAiError] = useState<string | null>(null);
+  const [bgPlates, setBgPlates] = useState<BackgroundPlate[]>([]);
+  const [activePlateId, setActivePlateId] = useState<string | null>(null);
+
+  const [openMenu, setOpenMenu] = useState<DockOpenMenu>('none');
+  const [countdown, setCountdown] = useState<number | null>(null);
+  const [isRecording, setIsRecording] = useState<boolean>(false);
+  const [isPaused, setIsPaused] = useState<boolean>(false);
+  const [elapsedMs, setElapsedMs] = useState<number>(0);
+  const [reviewTake, setReviewTake] = useState<RecordedTake | null>(null);
+  const [recordedWithMic, setRecordedWithMic] = useState<boolean>(false);
+  const [recordedWithSystemAudio, setRecordedWithSystemAudio] = useState<boolean>(false);
+
+  const outputFormat = useMemo(() => getPreferredOutputFormat(), []);
+  const activePlate = useMemo(
+    () => bgPlates.find((p) => p.id === activePlateId) ?? null,
+    [bgPlates, activePlateId],
   );
 
-  const outputDims = useMemo(
-    () => getOutputDimensions(recordingSettings.resolution, cropRect),
-    [recordingSettings.resolution, cropRect],
-  );
-
-  // Latest state snapshot ref for zero-rebind animation loop
-  const stateRef = useRef({
+  const liveStateRef = useRef({
     captureMode,
-    activeBackground,
-    blend,
-    mirrorCamera: recordingSettings.mirrorCamera,
-    presenterLayout,
-    cropRect,
-    compareSplit,
-    isLiveCamera,
-    isScreenShared,
+    resolution,
+    pipCorner,
+    cameraEnabled,
+    hasLiveCamera,
+    screenShared,
+    mirrorPreview,
+    micMuted,
+    noiseFilterEnabled,
+    bgMode,
+    blurStrength,
+    naturalBlend,
+    depthBlur,
+    activePlate,
+    selectedVideoId,
+    selectedAudioId,
     isRecording,
-    isPaused,
+    countdown,
+    reviewTake,
+    bgPlates,
   });
 
   useEffect(() => {
-    stateRef.current = {
+    liveStateRef.current = {
       captureMode,
-      activeBackground,
-      blend,
-      mirrorCamera: recordingSettings.mirrorCamera,
-      presenterLayout,
-      cropRect,
-      compareSplit,
-      isLiveCamera,
-      isScreenShared,
+      resolution,
+      pipCorner,
+      cameraEnabled,
+      hasLiveCamera,
+      screenShared,
+      mirrorPreview,
+      micMuted,
+      noiseFilterEnabled,
+      bgMode,
+      blurStrength,
+      naturalBlend,
+      depthBlur,
+      activePlate,
+      selectedVideoId,
+      selectedAudioId,
       isRecording,
-      isPaused,
+      countdown,
+      reviewTake,
+      bgPlates,
     };
-  }, [
-    captureMode,
-    activeBackground,
-    blend,
-    recordingSettings.mirrorCamera,
-    presenterLayout,
-    cropRect,
-    compareSplit,
-    isLiveCamera,
-    isScreenShared,
-    isRecording,
-    isPaused,
-  ]);
+  });
 
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
-  }, []);
-
-  useEffect(() => {
-    if (!toast) return;
-    const id = window.setTimeout(() => setToast(null), 3200);
-    return () => window.clearTimeout(id);
-  }, [toast]);
-
-  // Load persisted takes & check backend health
-  useEffect(() => {
-    loadAllTakes().then(setTakes);
-    fetch('/api/health')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
-        if (data?.ffmpeg) setFfmpegStatus(data.ffmpeg);
-      })
-      .catch(() => {});
-
-    navigator.mediaDevices
-      ?.enumerateDevices?.()
-      .then((devices) => {
-        setAudioDevices(devices.filter((d) => d.kind === 'audioinput'));
-      })
-      .catch(() => {});
-  }, []);
-
-  // Keep background media element synced with activeBackground
-  useEffect(() => {
-    if (!activeBackground || !activeBackground.src) {
-      bgMediaRef.current = null;
-      return;
-    }
-
-    if (activeBackground.isVideo) {
-      const vid = document.createElement('video');
-      vid.src = activeBackground.src;
-      vid.loop = true;
-      vid.muted = true;
-      vid.playsInline = true;
-      vid.crossOrigin = 'anonymous';
-      vid.play().catch(() => {});
-      bgMediaRef.current = vid;
-      return () => {
-        vid.pause();
-        vid.src = '';
-      };
-    }
-
-    const img = new Image();
-    if (/^https?:\/\//i.test(activeBackground.src)) {
-      img.crossOrigin = 'anonymous';
-    }
-    img.onload = () => {
-      bgMediaRef.current = img;
-    };
-    img.src = activeBackground.src;
-  }, [activeBackground]);
-
-  // Keep AudioMixer synced with settings
-  useEffect(() => {
-    audioMixerRef.current?.updateSettings({
-      muted: audioSettings.muted,
-      gain: audioSettings.gain,
-      voicePolish: audioSettings.voicePolish,
+  const syncAudioStatus = useCallback(() => {
+    const mixer = audioMixerRef.current;
+    setAudioStatus({
+      micActive: mixer?.hasMicAudio() ?? false,
+      micMuted: liveStateRef.current.micMuted,
+      systemAudioActive: mixer?.hasSystemAudio() ?? false,
     });
-  }, [audioSettings.muted, audioSettings.gain, audioSettings.voicePolish]);
-
-  // Keep WebGL compositor & record canvas sized to resolution + crop
-  useEffect(() => {
-    const stage = getStageDimensions(recordingSettings.resolution);
-    compositorRef.current?.resize(stage.width, stage.height);
-    if (recordCanvasRef.current) {
-      recordCanvasRef.current.width = outputDims.width;
-      recordCanvasRef.current.height = outputDims.height;
-    }
-  }, [recordingSettings.resolution, outputDims.width, outputDims.height]);
-
-  // Core Frame-Paced Engine Boot & Render Loop
-  useEffect(() => {
-    const stage = getStageDimensions(recordingSettings.resolution);
-    const compositor = new WebGLCompositor(stage.width, stage.height);
-    const segEngine = new SegmentationEngine();
-    const demoFeed = new DemoFeedController();
-    const audioMixer = new AudioMixer();
-
-    compositorRef.current = compositor;
-    segEngineRef.current = segEngine;
-    demoFeedRef.current = demoFeed;
-    audioMixerRef.current = audioMixer;
-
-    const recCanvas = document.createElement('canvas');
-    recCanvas.width = outputDims.width;
-    recCanvas.height = outputDims.height;
-    recordCanvasRef.current = recCanvas;
-
-    let alive = true;
-    segEngine.init().then(() => {
-      if (!alive) return;
-      const modeMap = {
-        'mediapipe-gpu': 'MediaPipe GPU Matte',
-        'mediapipe-cpu': 'MediaPipe CPU Matte',
-        fallback: 'Adaptive Matte Engine',
-      };
-      setSegEngineLabel(modeMap[segEngine.mode]);
-    });
-
-    let rafId = 0;
-    let frameIdx = 0;
-    let lastRenderMs = 0;
-
-    const loop = (nowMs: number) => {
-      if (!alive) return;
-      rafId = requestAnimationFrame(loop);
-
-      // Pace rendering cleanly (~30fps max budget unless live camera at 60fps) to keep UI responsive
-      const minInterval = stateRef.current.isLiveCamera ? 16 : 33;
-      if (nowMs - lastRenderMs < minInterval) return;
-      lastRenderMs = nowMs;
-
-      frameIdx++;
-      const s = stateRef.current;
-      const timeSec = nowMs / 1000;
-
-      // Update synthetic demo feeds if active
-      if (!s.isLiveCamera) {
-        demoFeed.updatePresenterFrame(timeSec);
-      }
-      if (!s.isScreenShared && (s.captureMode === 'screen' || s.captureMode === 'screen-cutout')) {
-        demoFeed.updateScreenFrame(timeSec);
-      }
-
-      const fgSource: HTMLVideoElement | HTMLCanvasElement | null =
-        s.isLiveCamera && camVideoRef.current && camVideoRef.current.readyState >= 2
-          ? camVideoRef.current
-          : demoFeed.getPresenterCanvas();
-
-      const screenSource: HTMLVideoElement | HTMLCanvasElement | null =
-        s.isScreenShared && screenVideoRef.current && screenVideoRef.current.readyState >= 2
-          ? screenVideoRef.current
-          : demoFeed.getScreenCanvas();
-
-      const needsMask =
-        s.captureMode === 'screen-cutout' ||
-        (s.captureMode !== 'screen' && Boolean(s.activeBackground && s.activeBackground.kind !== 'none'));
-
-      // Run MediaPipe segmentation smoothly (adaptive stride keeps main thread snappy)
-      const segStride = s.isLiveCamera ? (segEngine.mode === 'mediapipe-gpu' ? 1 : 2) : 3;
-      if (needsMask && fgSource && (frameIdx % segStride === 0 || !lastMaskRef.current)) {
-        const res = segEngine.segment(fgSource, nowMs);
-        if (res) lastMaskRef.current = res;
-      }
-
-      const previewCanvas = previewCanvasRef.current;
-      if (previewCanvas) {
-        compositor.render(
-          {
-            captureMode: s.captureMode,
-            fgSource,
-            screenSource,
-            bgKind: s.activeBackground?.kind ?? 'none',
-            bgMedia: bgMediaRef.current,
-            bgColor: s.activeBackground?.color ?? '#00b140',
-            maskData: lastMaskRef.current?.data ?? null,
-            maskWidth: lastMaskRef.current?.width ?? 0,
-            maskHeight: lastMaskRef.current?.height ?? 0,
-            blend: s.blend,
-            mirrorCamera: s.mirrorCamera,
-            presenterLayout: s.presenterLayout,
-            cropRect: s.cropRect,
-            compareSplit: s.compareSplit,
-            timeSec,
-          },
-          previewCanvas,
-          s.isRecording ? recordCanvasRef.current : null,
-        );
-      }
-
-      // Sync UI telemetry at ~5Hz to avoid excessive React re-renders
-      if (frameIdx % 6 === 0) {
-        const amb = compositor.getAmbientLight();
-        setAmbientLight({ ...amb });
-
-        const realLevel = audioMixer.getLevel();
-        if (s.isLiveCamera) {
-          setAudioLevel(realLevel);
-        } else {
-          const demoPulse = Math.max(
-            0,
-            0.22 + Math.sin(timeSec * 4.5) * 0.14 + Math.sin(timeSec * 11.3) * 0.08,
-          );
-          setAudioLevel(realLevel > 0.01 ? realLevel : demoPulse);
-        }
-
-        if (s.isRecording && !s.isPaused) {
-          const elapsed =
-            (performance.now() - recStartMsRef.current - recPausedAccumMsRef.current) / 1000;
-          setElapsedSec(Math.max(0, elapsed));
-        }
-      }
-    };
-
-    rafId = requestAnimationFrame(loop);
-
-    return () => {
-      alive = false;
-      cancelAnimationFrame(rafId);
-      compositor.dispose();
-      segEngine.dispose();
-      audioMixer.dispose();
-      camStreamRef.current?.getTracks().forEach((t) => t.stop());
-      screenStreamRef.current?.getTracks().forEach((t) => t.stop());
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Connect / Disconnect Live Webcam + Mic
-  const handleToggleCameraSource = useCallback(async () => {
-    if (isLiveCamera) {
-      camStreamRef.current?.getTracks().forEach((t) => t.stop());
-      camStreamRef.current = null;
-      audioMixerRef.current?.setMicStream(null);
-      setIsLiveCamera(false);
-      showToast('Switched to Studio Demo Presenter feed');
-      return;
-    }
-
+  const refreshDevices = useCallback(async () => {
+    if (!navigator.mediaDevices?.enumerateDevices) return;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          width: { ideal: 1920 },
-          height: { ideal: 1080 },
-          frameRate: { ideal: 30 },
-        },
-        audio: audioSettings.selectedDeviceId
-          ? { deviceId: { exact: audioSettings.selectedDeviceId } }
-          : true,
+      const all = await navigator.mediaDevices.enumerateDevices();
+      if (!mountedRef.current) return;
+
+      const videos: MediaDeviceSummary[] = [];
+      const audios: MediaDeviceSummary[] = [];
+
+      all.forEach((dev) => {
+        if (dev.kind === 'videoinput') {
+          videos.push({
+            deviceId: dev.deviceId,
+            label: dev.label || `Camera ${videos.length + 1}`,
+            kind: 'videoinput',
+          });
+        } else if (dev.kind === 'audioinput') {
+          audios.push({
+            deviceId: dev.deviceId,
+            label: dev.label || `Microphone ${audios.length + 1}`,
+            kind: 'audioinput',
+          });
+        }
       });
 
-      camStreamRef.current = stream;
-      if (!camVideoRef.current) {
-        camVideoRef.current = document.createElement('video');
-        camVideoRef.current.muted = true;
-        camVideoRef.current.playsInline = true;
+      setVideoDevices(videos);
+      setAudioDevices(audios);
+
+      const currentVideoId =
+        cameraStreamRef.current?.getVideoTracks()[0]?.getSettings().deviceId ?? '';
+      if (currentVideoId) {
+        setSelectedVideoId(currentVideoId);
+      } else if (videos.length > 0 && !liveStateRef.current.selectedVideoId) {
+        setSelectedVideoId(videos[0].deviceId);
       }
-      camVideoRef.current.srcObject = stream;
-      await camVideoRef.current.play();
 
-      audioMixerRef.current?.setMicStream(stream);
-      setIsLiveCamera(true);
-      showToast('Live webcam & studio mic connected');
-
-      const devices = await navigator.mediaDevices.enumerateDevices();
-      setAudioDevices(devices.filter((d) => d.kind === 'audioinput'));
+      const currentAudioId =
+        micStreamRef.current?.getAudioTracks()[0]?.getSettings().deviceId ?? '';
+      if (currentAudioId) {
+        setSelectedAudioId(currentAudioId);
+      } else if (audios.length > 0 && !liveStateRef.current.selectedAudioId) {
+        setSelectedAudioId(audios[0].deviceId);
+      }
     } catch {
-      showToast('No webcam accessible here — continuing with Studio Demo Presenter');
+      // Ignore device enumeration failure on restricted contexts
     }
-  }, [audioSettings.selectedDeviceId, isLiveCamera, showToast]);
+  }, []);
 
-  // Share OS Screen
-  const handleStartScreenShare = useCallback(async () => {
-    if (isScreenShared) {
-      screenStreamRef.current?.getTracks().forEach((t) => t.stop());
-      screenStreamRef.current = null;
-      audioMixerRef.current?.setSystemStream(null);
-      setIsScreenShared(false);
-      showToast('Stopped screen share — showing Demo Keynote Deck');
-      return;
-    }
+  const clearCountdownTimers = useCallback(() => {
+    countdownTimersRef.current.forEach((id) => window.clearTimeout(id));
+    countdownTimersRef.current = [];
+  }, []);
 
+  const stopRecording = useCallback(async () => {
+    const recorder = recorderRef.current;
+    if (!recorder || !recorder.isRecording) return;
+    liveStateRef.current.isRecording = false;
     try {
-      const stream = await navigator.mediaDevices.getDisplayMedia({
-        video: { frameRate: { ideal: 30 } },
-        audio: audioSettings.includeSystemAudio,
-      });
-      screenStreamRef.current = stream;
-      if (!screenVideoRef.current) {
-        screenVideoRef.current = document.createElement('video');
-        screenVideoRef.current.muted = true;
-        screenVideoRef.current.playsInline = true;
-      }
-      screenVideoRef.current.srcObject = stream;
-      await screenVideoRef.current.play();
-      audioMixerRef.current?.setSystemStream(stream);
-      setIsScreenShared(true);
-
-      stream.getVideoTracks()[0]?.addEventListener('ended', () => {
-        setIsScreenShared(false);
-        audioMixerRef.current?.setSystemStream(null);
-      });
-      showToast('Live screen capture active');
-    } catch {
-      showToast('Screen share canceled — using interactive Demo Deck');
-    }
-  }, [audioSettings.includeSystemAudio, isScreenShared, showToast]);
-
-  // Mode change handler
-  const handleModeChange = useCallback((mode: CaptureMode) => {
-    setCaptureMode(mode);
-    if (mode === 'cutout-crop' && aspectPreset === '16:9') {
-      setAspectPreset('custom');
-      setCropRect(computeCropForAspect('custom'));
-    }
-    if (mode === 'screen') {
-      setCompareSplit(null);
-    }
-  }, [aspectPreset]);
-
-  // Aspect preset change handler
-  const handleAspectChange = useCallback((preset: AspectPreset) => {
-    setAspectPreset(preset);
-    setCropRect((prev) => computeCropForAspect(preset, prev));
-  }, []);
-
-  // Select virtual background + apply its tailored natural blend preset
-  const handleSelectBackground = useCallback((item: BackgroundItem) => {
-    setActiveBgId(item.id);
-    if (item.recommendedBlend) {
-      setBlend((prev) => ({ ...prev, ...item.recommendedBlend }));
-    }
-  }, []);
-
-  // Auto-Harmonize natural blend for the current background
-  const handleAutoBlend = useCallback(() => {
-    if (activeBackground?.recommendedBlend) {
-      setBlend({ ...DEFAULT_BLEND_SETTINGS, ...activeBackground.recommendedBlend });
-    } else {
-      setBlend({ ...DEFAULT_BLEND_SETTINGS });
-    }
-    showToast('Natural Light Wrap & Ambient Color Match harmonized');
-  }, [activeBackground, showToast]);
-
-  // Custom Background Upload (image or looping video)
-  const handleUploadBackground = useCallback((file: File) => {
-    const isVideo = file.type.startsWith('video/');
-    const url = URL.createObjectURL(file);
-    const newItem: BackgroundItem = {
-      id: `upload-${Date.now()}`,
-      name: file.name.replace(/\.[^.]+$/, '').slice(0, 22),
-      kind: 'upload',
-      src: url,
-      isVideo,
-      createdAt: Date.now(),
-      recommendedBlend: {
-        lightWrap: 0.62,
-        colorMatch: 0.56,
-        bgBokeh: isVideo ? 0.15 : 0.28,
-        spillSuppression: 0.7,
-        filmGrain: 0.16,
-      },
-    };
-    setBackgrounds((prev) => [newItem, ...prev]);
-    handleSelectBackground(newItem);
-    showToast(`Applied custom ${isVideo ? 'video' : 'image'} backdrop`);
-  }, [handleSelectBackground, showToast]);
-
-  // AI Background Generation (instant client-side Studio Synthesizer, or OpenAI/Gemini via API)
-  const handleGenerateAIBackground = useCallback(
-    async (prompt: string, style: string, lighting: string) => {
-      setIsGeneratingAI(true);
-      setAiError(null);
-      try {
-        const shortTitle =
-          prompt
-            .split(/\s+/)
-            .slice(0, 3)
-            .join(' ')
-            .replace(/[,.;:]+$/, '') || 'AI Studio Set';
-
-        if (aiConfig.provider === 'studio') {
-          const synth = synthesizeStudioBackground(prompt, style, lighting);
-          const aiItem: BackgroundItem = {
-            id: `ai-${Date.now()}`,
-            name: `AI · ${shortTitle}`,
-            kind: 'ai',
-            src: synth.dataUrl,
-            prompt,
-            lightingTemp: synth.lightingTemp,
-            recommendedBlend: synth.recommendedBlend,
-            createdAt: Date.now(),
-          };
-          setBackgrounds((prev) => [aiItem, ...prev]);
-          handleSelectBackground(aiItem);
-          showToast('AI background generated & auto-blended');
-          return;
+      const take = await recorder.stop();
+      if (!mountedRef.current) {
+        if (take.url.startsWith('blob:')) {
+          URL.revokeObjectURL(take.url);
         }
-
-        const res = await fetch('/api/ai/generate-background', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            prompt,
-            style,
-            lighting,
-            provider: aiConfig.provider,
-            apiKey: aiConfig.apiKey,
-            customEndpoint: aiConfig.customEndpoint,
-            customModel: aiConfig.customModel,
-          }),
-        });
-
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data?.error || 'AI generation failed');
-        }
-
-        let dataUrl = '';
-        let lightingTemp = '4200K Studio Key';
-        let recommendedBlend: Partial<BlendSettings> = {
-          lightWrap: 0.65,
-          colorMatch: 0.58,
-          bgBokeh: 0.26,
-          spillSuppression: 0.7,
-          filmGrain: 0.16,
-        };
-
-        if (data.mode === 'image' && data.dataUrl) {
-          dataUrl = data.dataUrl;
-          lightingTemp = `${aiConfig.provider.toUpperCase()} AI Set`;
-        } else {
-          const synth = synthesizeStudioBackground(prompt, style, lighting);
-          dataUrl = synth.dataUrl;
-          lightingTemp = synth.lightingTemp;
-          recommendedBlend = synth.recommendedBlend;
-        }
-
-        const aiItem: BackgroundItem = {
-          id: `ai-${Date.now()}`,
-          name: `AI · ${shortTitle}`,
-          kind: 'ai',
-          src: dataUrl,
-          prompt,
-          lightingTemp,
-          recommendedBlend,
-          createdAt: Date.now(),
-        };
-
-        setBackgrounds((prev) => [aiItem, ...prev]);
-        handleSelectBackground(aiItem);
-        showToast('AI background generated & auto-blended');
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Generation error';
-        setAiError(msg);
-      } finally {
-        setIsGeneratingAI(false);
-      }
-    },
-    [aiConfig, handleSelectBackground, showToast],
-  );
-
-  // Start MediaRecorder on the exact cropped output canvas + mixed studio audio
-  const beginRecordingNow = useCallback(() => {
-    const recCanvas = recordCanvasRef.current;
-    if (!recCanvas) return;
-
-    const videoStream = recCanvas.captureStream(recordingSettings.fps);
-    const mixedAudio = audioMixerRef.current?.getOutputStream();
-    const combinedTracks: MediaStreamTrack[] = [...videoStream.getVideoTracks()];
-    if (mixedAudio && !audioSettings.muted) {
-      combinedTracks.push(...mixedAudio.getAudioTracks());
-    }
-    const combinedStream = new MediaStream(combinedTracks);
-
-    const mimeCandidates = [
-      'video/webm;codecs=vp9,opus',
-      'video/webm;codecs=vp8,opus',
-      'video/webm',
-    ];
-    const mimeType =
-      mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) || 'video/webm';
-
-    const recorder = new MediaRecorder(combinedStream, {
-      mimeType,
-      videoBitsPerSecond: recordingSettings.bitrateMbps * 1_000_000,
-    });
-
-    recordedChunksRef.current = [];
-    activeMarkersRef.current = [];
-    recStartMsRef.current = performance.now();
-    recPausedAccumMsRef.current = 0;
-
-    recorder.ondataavailable = (ev) => {
-      if (ev.data && ev.data.size > 0) {
-        recordedChunksRef.current.push(ev.data);
-      }
-    };
-
-    recorder.onstop = async () => {
-      const durationSec = Math.max(
-        0.5,
-        (performance.now() - recStartMsRef.current - recPausedAccumMsRef.current) / 1000,
-      );
-      const blob = new Blob(recordedChunksRef.current, { type: mimeType });
-      const thumbCanvas = document.createElement('canvas');
-      thumbCanvas.width = 320;
-      thumbCanvas.height = Math.max(180, Math.round(320 * (recCanvas.height / recCanvas.width)));
-      const tCtx = thumbCanvas.getContext('2d');
-      tCtx?.drawImage(recCanvas, 0, 0, thumbCanvas.width, thumbCanvas.height);
-
-      const newTake: RecordedTake = {
-        id: `take-${Date.now()}`,
-        title: `Take ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} (${aspectPreset})`,
-        createdAt: Date.now(),
-        durationSec,
-        width: recCanvas.width,
-        height: recCanvas.height,
-        aspectPreset,
-        captureMode,
-        mimeType,
-        sizeBytes: blob.size,
-        thumbnailDataUrl: thumbCanvas.toDataURL('image/jpeg', 0.8),
-        markers: [...activeMarkersRef.current],
-        trimStartSec: 0,
-        trimEndSec: durationSec,
-        blob,
-      };
-
-      await saveTake(newTake).catch(() => {});
-      setTakes((prev) => [newTake, ...prev]);
-      setIsRecording(false);
-      setIsPaused(false);
-      setElapsedSec(0);
-      showToast('Take saved to Takes Library');
-    };
-
-    mediaRecorderRef.current = recorder;
-    recorder.start(250);
-    setIsRecording(true);
-    setIsPaused(false);
-    setElapsedSec(0);
-  }, [
-    aspectPreset,
-    audioSettings.muted,
-    captureMode,
-    recordingSettings.bitrateMbps,
-    recordingSettings.fps,
-    showToast,
-  ]);
-
-  const handleToggleRecord = useCallback(() => {
-    if (isRecording) {
-      mediaRecorderRef.current?.stop();
-      return;
-    }
-
-    const secs = recordingSettings.countdownSeconds;
-    if (secs === 0) {
-      beginRecordingNow();
-      return;
-    }
-
-    setCountdownValue(secs);
-    let remaining = secs;
-    const interval = window.setInterval(() => {
-      remaining -= 1;
-      if (remaining <= 0) {
-        window.clearInterval(interval);
-        setCountdownValue(null);
-        beginRecordingNow();
-      } else {
-        setCountdownValue(remaining);
-      }
-    }, 1000);
-  }, [beginRecordingNow, isRecording, recordingSettings.countdownSeconds]);
-
-  const handleTogglePause = useCallback(() => {
-    const rec = mediaRecorderRef.current;
-    if (!rec || !isRecording) return;
-    if (isPaused) {
-      rec.resume();
-      recPausedAccumMsRef.current += performance.now() - recPauseStartMsRef.current;
-      setIsPaused(false);
-    } else {
-      rec.pause();
-      recPauseStartMsRef.current = performance.now();
-      setIsPaused(true);
-    }
-  }, [isPaused, isRecording]);
-
-  const handleAddMarker = useCallback(() => {
-    if (!isRecording) return;
-    const marker: ChapterMarker = {
-      id: `m-${Date.now()}`,
-      timeSec: elapsedSec,
-      label: `Highlight ${activeMarkersRef.current.length + 1}`,
-    };
-    activeMarkersRef.current.push(marker);
-    showToast(`Dropped marker: ${marker.label}`);
-  }, [elapsedSec, isRecording, showToast]);
-
-  const handleCaptureSnapshot = useCallback(() => {
-    const src = previewCanvasRef.current;
-    if (!src) return;
-    const out = document.createElement('canvas');
-    out.width = outputDims.width;
-    out.height = outputDims.height;
-    const ctx = out.getContext('2d');
-    if (!ctx) return;
-    ctx.drawImage(
-      src,
-      Math.round(cropRect.x * src.width),
-      Math.round(cropRect.y * src.height),
-      Math.max(2, Math.round(cropRect.w * src.width)),
-      Math.max(2, Math.round(cropRect.h * src.height)),
-      0,
-      0,
-      out.width,
-      out.height,
-    );
-    const a = document.createElement('a');
-    a.href = out.toDataURL('image/png');
-    a.download = `framecut-still-${Date.now()}.png`;
-    a.click();
-    showToast('Saved high-res PNG still frame');
-  }, [cropRect, outputDims.height, outputDims.width, showToast]);
-
-  // Keyboard shortcuts (M for chapter marker while recording)
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (
-        e.target instanceof HTMLInputElement ||
-        e.target instanceof HTMLTextAreaElement
-      ) {
         return;
       }
-      if (e.key.toLowerCase() === 'm' && isRecording) {
-        handleAddMarker();
+      setIsRecording(false);
+      setIsPaused(false);
+      setElapsedMs(0);
+      setReviewTake((prev) => {
+        if (prev?.url.startsWith('blob:')) {
+          URL.revokeObjectURL(prev.url);
+        }
+        return take;
+      });
+    } catch {
+      if (mountedRef.current) {
+        setIsRecording(false);
+        setIsPaused(false);
       }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [handleAddMarker, isRecording]);
+    }
+  }, []);
 
-  const handleUpdateAIConfig = useCallback((patch: Partial<AIProviderConfig>) => {
-    setAiConfig((prev) => {
-      const next = { ...prev, ...patch };
-      try {
-        localStorage.setItem(AI_CONFIG_KEY, JSON.stringify(next));
-      } catch {
-        // ignore storage errors
+  const attachCameraTracks = useCallback(
+    async (stream: MediaStream, isActive: () => boolean) => {
+      const videoTracks = stream.getVideoTracks();
+      const audioTracks = stream.getAudioTracks();
+
+      if (!isActive()) {
+        stopMediaStream(stream);
+        return;
       }
-      return next;
+
+      if (videoTracks.length > 0) {
+        const nextCamStream = new MediaStream(videoTracks);
+        stopMediaStream(cameraStreamRef.current);
+        cameraStreamRef.current = nextCamStream;
+
+        const videoEl = cameraVideoRef.current;
+        if (videoEl) {
+          videoEl.srcObject = nextCamStream;
+          await videoEl.play().catch(() => {});
+        }
+
+        const primaryVideoTrack = videoTracks[0];
+        primaryVideoTrack.addEventListener('ended', () => {
+          if (cameraStreamRef.current !== nextCamStream || !mountedRef.current) {
+            return;
+          }
+          cameraStreamRef.current = null;
+          if (cameraVideoRef.current) {
+            cameraVideoRef.current.srcObject = null;
+          }
+          liveStateRef.current.hasLiveCamera = false;
+          setHasLiveCamera(false);
+          setCameraPermission('no-device');
+          compositorRef.current?.resetTemporalMask();
+          segmenterRef.current?.reset();
+          void refreshDevices();
+        });
+
+        segmenterRef.current?.reset();
+        compositorRef.current?.resetTemporalMask();
+        liveStateRef.current.hasLiveCamera = true;
+        liveStateRef.current.cameraEnabled = true;
+        setHasLiveCamera(true);
+        setCameraEnabled(true);
+      }
+
+      if (audioTracks.length > 0) {
+        const nextMicStream = new MediaStream(audioTracks);
+        stopMediaStream(micStreamRef.current);
+        micStreamRef.current = nextMicStream;
+        audioMixerRef.current?.setMicStream(nextMicStream);
+      }
+
+      setCameraPermission('granted');
+      setCameraError(null);
+      syncAudioStatus();
+      await refreshDevices();
+    },
+    [refreshDevices, syncAudioStatus],
+  );
+
+  const requestCameraAndMicInternal = useCallback(
+    async (withAudio: boolean, isActive: () => boolean) => {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        if (isActive()) {
+          setCameraPermission('no-device');
+          liveStateRef.current.hasLiveCamera = false;
+          setHasLiveCamera(false);
+        }
+        return;
+      }
+
+      if (isActive()) {
+        setCameraPermission('checking');
+        setCameraError(null);
+      }
+
+      const spec = getResolutionConfig(liveStateRef.current.resolution);
+      const buildVideoConstraint = (deviceId?: string): MediaTrackConstraints => ({
+        width: { ideal: spec.width },
+        height: { ideal: spec.height },
+        frameRate: { ideal: 30 },
+        ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
+      });
+
+      const buildAudioConstraint = (
+        includeAudio: boolean,
+        deviceId?: string,
+      ): boolean | MediaTrackConstraints =>
+        includeAudio
+          ? {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+              ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
+            }
+          : false;
+
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: buildVideoConstraint(liveStateRef.current.selectedVideoId || undefined),
+          audio: buildAudioConstraint(
+            withAudio,
+            liveStateRef.current.selectedAudioId || undefined,
+          ),
+        });
+        await attachCameraTracks(stream, isActive);
+        return;
+      } catch (firstErr) {
+        if (!isActive()) return;
+
+        const errName = firstErr instanceof Error ? firstErr.name : '';
+
+        // Retry cleanly without deviceId if a previously selected device was unplugged
+        if (
+          errName === 'OverconstrainedError' &&
+          (liveStateRef.current.selectedVideoId || liveStateRef.current.selectedAudioId)
+        ) {
+          try {
+            const fallbackStream = await navigator.mediaDevices.getUserMedia({
+              video: buildVideoConstraint(),
+              audio: buildAudioConstraint(withAudio),
+            });
+            await attachCameraTracks(fallbackStream, isActive);
+            return;
+          } catch (retryErr) {
+            if (!isActive()) return;
+            const classified = classifyMediaError(retryErr);
+            setCameraPermission(classified.status);
+            setCameraError(classified.message);
+            liveStateRef.current.hasLiveCamera = false;
+            setHasLiveCamera(false);
+            return;
+          }
+        }
+
+        // If mic is absent/blocked on desktop, retry camera-only when a video input exists
+        if (
+          withAudio &&
+          (errName === 'NotFoundError' ||
+            errName === 'DevicesNotFoundError' ||
+            errName === 'NotAllowedError')
+        ) {
+          try {
+            const devs = await navigator.mediaDevices.enumerateDevices?.();
+            const hasVideoInput = devs?.some((d) => d.kind === 'videoinput') ?? false;
+            const hasAudioInput = devs?.some((d) => d.kind === 'audioinput') ?? false;
+
+            if (hasVideoInput && (!hasAudioInput || errName === 'NotFoundError')) {
+              const videoOnlyStream = await navigator.mediaDevices.getUserMedia({
+                video: buildVideoConstraint(),
+                audio: false,
+              });
+              await attachCameraTracks(videoOnlyStream, isActive);
+              return;
+            }
+          } catch {
+            // Fall through to primary classification
+          }
+        }
+
+        const classified = classifyMediaError(firstErr);
+        setCameraPermission(classified.status);
+        setCameraError(classified.message);
+        liveStateRef.current.hasLiveCamera = false;
+        setHasLiveCamera(false);
+        void refreshDevices();
+      }
+    },
+    [attachCameraTracks, refreshDevices],
+  );
+
+  // Initialize WebGLCompositor, SegmentationEngine, AudioMixer, RecorderController & permissions on mount
+  useEffect(() => {
+    let active = true;
+    mountedRef.current = true;
+
+    const spec = getResolutionConfig(liveStateRef.current.resolution);
+    const compositor = new WebGLCompositor(spec.width, spec.height);
+    const segmenter = new SegmentationEngine();
+    const audioMixer = new AudioMixer();
+    const recorder = new RecorderController();
+
+    compositorRef.current = compositor;
+    segmenterRef.current = segmenter;
+    audioMixerRef.current = audioMixer;
+    recorderRef.current = recorder;
+
+    audioMixer.setMicMuted(liveStateRef.current.micMuted);
+    audioMixer.setNoiseFilterEnabled(liveStateRef.current.noiseFilterEnabled);
+
+    void segmenter.init();
+
+    const initPermissions = async () => {
+      try {
+        await navigator.permissions?.query({ name: 'camera' as PermissionName });
+      } catch {
+        // Ignore if Permissions API or 'camera' descriptor is unsupported
+      }
+      if (!active) return;
+      await requestCameraAndMicInternal(true, () => active);
+    };
+
+    void initPermissions();
+
+    const handleDeviceChange = () => {
+      void refreshDevices();
+    };
+    navigator.mediaDevices?.addEventListener?.('devicechange', handleDeviceChange);
+
+    const camVideoEl = cameraVideoRef.current;
+    const scrVideoEl = screenVideoRef.current;
+
+    return () => {
+      active = false;
+      mountedRef.current = false;
+      navigator.mediaDevices?.removeEventListener?.(
+        'devicechange',
+        handleDeviceChange,
+      );
+      clearCountdownTimers();
+      aiAbortRef.current?.abort();
+      aiAbortRef.current = null;
+
+      stopMediaStream(cameraStreamRef.current);
+      cameraStreamRef.current = null;
+      stopMediaStream(micStreamRef.current);
+      micStreamRef.current = null;
+      stopMediaStream(screenStreamRef.current);
+      screenStreamRef.current = null;
+
+      if (camVideoEl) camVideoEl.srcObject = null;
+      if (scrVideoEl) scrVideoEl.srcObject = null;
+
+      if (liveStateRef.current.reviewTake?.url.startsWith('blob:')) {
+        URL.revokeObjectURL(liveStateRef.current.reviewTake.url);
+      }
+      liveStateRef.current.bgPlates.forEach((plate) => revokeBackgroundPlate(plate));
+
+      recorder.dispose();
+      audioMixer.dispose();
+      segmenter.dispose();
+      compositor.dispose();
+
+      recorderRef.current = null;
+      audioMixerRef.current = null;
+      segmenterRef.current = null;
+      compositorRef.current = null;
+    };
+  }, [clearCountdownTimers, refreshDevices, requestCameraAndMicInternal]);
+
+  // Resize WebGLCompositor cleanly when resolution preset changes
+  useEffect(() => {
+    const spec = getResolutionConfig(resolution);
+    compositorRef.current?.resize(spec.width, spec.height);
+
+    const videoTrack = cameraStreamRef.current?.getVideoTracks()[0];
+    if (videoTrack && !liveStateRef.current.isRecording) {
+      videoTrack
+        .applyConstraints({
+          width: { ideal: spec.width },
+          height: { ideal: spec.height },
+          frameRate: { ideal: 30 },
+        })
+        .catch(() => {});
+    }
+  }, [resolution]);
+
+  // Single shared frame render callback for visible rAF AND background tab Web Worker
+  const renderFrame = useCallback(() => {
+    const canvas = previewCanvasRef.current;
+    const compositor = compositorRef.current;
+    if (!canvas || !compositor) return;
+
+    const state = liveStateRef.current;
+    const mode = state.captureMode;
+    const currentBgMode = state.bgMode;
+    const plate = state.activePlate;
+    const camVideo = cameraVideoRef.current;
+    const scrVideo = screenVideoRef.current;
+
+    const camReady =
+      state.cameraEnabled &&
+      state.hasLiveCamera &&
+      isVideoReady(camVideo);
+    const scrReady = state.screenShared && isVideoReady(scrVideo);
+    const now = performance.now();
+
+    if (mode === 'camera') {
+      const effectiveBgMode: BackgroundMode =
+        (currentBgMode === 'ai' || currentBgMode === 'image') && !plate
+          ? 'off'
+          : currentBgMode;
+
+      let maskResult = null;
+      if (camReady && camVideo && effectiveBgMode !== 'off') {
+        maskResult = segmenterRef.current?.segment(camVideo, now) ?? null;
+      }
+
+      compositor.renderCameraFrame(
+        {
+          fgSource: camReady ? camVideo : null,
+          bgMode: effectiveBgMode,
+          bgMedia: plate?.image ?? null,
+          maskData: maskResult?.data ?? null,
+          maskWidth: maskResult?.width,
+          maskHeight: maskResult?.height,
+          naturalBlend: state.naturalBlend,
+          depthBlur:
+            effectiveBgMode === 'blur'
+              ? state.blurStrength
+              : state.depthBlur,
+          mirror: false,
+          timeSec: now * 0.001,
+        },
+        canvas,
+      );
+      return;
+    }
+
+    if (mode === 'screen') {
+      compositor.renderScreenFrame(
+        {
+          screenSource: scrReady ? scrVideo : null,
+          backdropColor: '#09090B',
+        },
+        canvas,
+      );
+      return;
+    }
+
+    // Screen + Cam mode
+    const effectiveBgMode: BackgroundMode =
+      (currentBgMode === 'ai' || currentBgMode === 'image') && !plate
+        ? 'off'
+        : currentBgMode;
+
+    let maskResult = null;
+    if (camReady && camVideo) {
+      maskResult = segmenterRef.current?.segment(camVideo, now) ?? null;
+    }
+
+    const mirrorPip =
+      state.mirrorPreview &&
+      !state.isRecording &&
+      state.countdown === null;
+
+    compositor.renderScreenCamFrame(
+      {
+        screenSource: scrReady ? scrVideo : null,
+        fgSource: camReady ? camVideo : null,
+        bgMode: effectiveBgMode,
+        bgMedia: plate?.image ?? null,
+        maskData: maskResult?.data ?? null,
+        maskWidth: maskResult?.width,
+        maskHeight: maskResult?.height,
+        naturalBlend: state.naturalBlend,
+        depthBlur:
+          effectiveBgMode === 'blur'
+            ? state.blurStrength
+            : state.depthBlur,
+        pipCorner: state.pipCorner,
+        mirrorMask: mirrorPip,
+        backdropColor: '#09090B',
+        timeSec: now * 0.001,
+      },
+      canvas,
+    );
+  }, []);
+
+  // Visible rAF render loop + throttled VU meter / recording timer updates
+  useEffect(() => {
+    if (reviewTake) return;
+
+    let rafId = 0;
+    let lastUiUpdate = 0;
+
+    const tick = (now: number) => {
+      if (document.visibilityState === 'visible') {
+        renderFrame();
+      }
+
+      if (now - lastUiUpdate >= 80) {
+        lastUiUpdate = now;
+        if (audioMixerRef.current) {
+          setMicLevel(audioMixerRef.current.getMicLevel());
+        }
+        if (recorderRef.current?.isRecording) {
+          setElapsedMs(recorderRef.current.getElapsedMs());
+        }
+      }
+
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    rafId = window.requestAnimationFrame(tick);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+    };
+  }, [renderFrame, reviewTake]);
+
+  const requestScreenShare = useCallback(async () => {
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      setScreenError('Screen sharing is not supported in this browser.');
+      return;
+    }
+
+    setScreenError(null);
+    const displayOptions = {
+      video: {
+        frameRate: { ideal: 30, max: 60 },
+      },
+      audio: {
+        suppressLocalAudioPlayback: false,
+      },
+      systemAudio: 'include',
+      surfaceSwitching: 'include',
+      selfBrowserSurface: 'exclude',
+    } as unknown as DisplayMediaStreamOptions;
+
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia(displayOptions);
+      if (!mountedRef.current) {
+        stopMediaStream(stream);
+        return;
+      }
+
+      const previousScreen = screenStreamRef.current;
+      screenStreamRef.current = stream;
+      stopMediaStream(previousScreen);
+
+      const scrVideo = screenVideoRef.current;
+      if (scrVideo) {
+        scrVideo.srcObject = stream;
+        await scrVideo.play().catch(() => {});
+      }
+
+      audioMixerRef.current?.setSystemStream(stream);
+      liveStateRef.current.screenShared = true;
+      setScreenShared(true);
+      syncAudioStatus();
+
+      const primaryTrack = stream.getVideoTracks()[0];
+      primaryTrack?.addEventListener('ended', () => {
+        if (screenStreamRef.current !== stream || !mountedRef.current) return;
+        screenStreamRef.current = null;
+        if (screenVideoRef.current) {
+          screenVideoRef.current.srcObject = null;
+        }
+        audioMixerRef.current?.setSystemStream(null);
+        liveStateRef.current.screenShared = false;
+        setScreenShared(false);
+        syncAudioStatus();
+
+        if (
+          recorderRef.current?.isRecording &&
+          liveStateRef.current.captureMode === 'screen'
+        ) {
+          void stopRecording();
+        }
+      });
+    } catch (err) {
+      if (!mountedRef.current) return;
+      const errName = err instanceof Error ? err.name : '';
+      if (errName === 'NotAllowedError' || errName === 'AbortError') {
+        return;
+      }
+      setScreenError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to start screen sharing.',
+      );
+    }
+  }, [stopRecording, syncAudioStatus]);
+
+  const handleModeChange = useCallback(
+    (nextMode: CaptureMode) => {
+      const state = liveStateRef.current;
+      if (state.isRecording || state.countdown !== null || state.reviewTake) {
+        return;
+      }
+      liveStateRef.current.captureMode = nextMode;
+      setCaptureMode(nextMode);
+      setOpenMenu('none');
+      setScreenError(null);
+      compositorRef.current?.resetTemporalMask();
+      segmenterRef.current?.reset();
+
+      if (
+        (nextMode === 'screen' || nextMode === 'screen-cam') &&
+        !screenStreamRef.current
+      ) {
+        void requestScreenShare();
+      }
+    },
+    [requestScreenShare],
+  );
+
+  const handleToggleMicMute = useCallback(() => {
+    const mixer = audioMixerRef.current;
+    if (!mixer?.hasMicAudio()) {
+      void (async () => {
+        try {
+          const micStream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+              ...(liveStateRef.current.selectedAudioId
+                ? { deviceId: { exact: liveStateRef.current.selectedAudioId } }
+                : {}),
+            },
+          });
+          if (!mountedRef.current) {
+            stopMediaStream(micStream);
+            return;
+          }
+          stopMediaStream(micStreamRef.current);
+          micStreamRef.current = micStream;
+          mixer?.setMicStream(micStream);
+          mixer?.setMicMuted(false);
+          liveStateRef.current.micMuted = false;
+          setMicMuted(false);
+          syncAudioStatus();
+          void refreshDevices();
+        } catch {
+          // Ignore if mic permission denied or absent
+        }
+      })();
+      return;
+    }
+
+    const nextMuted = !liveStateRef.current.micMuted;
+    liveStateRef.current.micMuted = nextMuted;
+    setMicMuted(nextMuted);
+    mixer.setMicMuted(nextMuted);
+    setAudioStatus((prev) => ({ ...prev, micMuted: nextMuted }));
+  }, [refreshDevices, syncAudioStatus]);
+
+  const handleSelectAudioDevice = useCallback(
+    (deviceId: string) => {
+      setSelectedAudioId(deviceId);
+      void (async () => {
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              deviceId: { exact: deviceId },
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+            },
+          });
+          if (!mountedRef.current) {
+            stopMediaStream(stream);
+            return;
+          }
+          stopMediaStream(micStreamRef.current);
+          micStreamRef.current = stream;
+          audioMixerRef.current?.setMicStream(stream);
+          syncAudioStatus();
+        } catch {
+          // Keep current mic if device switch fails
+        }
+      })();
+    },
+    [syncAudioStatus],
+  );
+
+  const handleToggleNoiseFilter = useCallback(() => {
+    const next = !liveStateRef.current.noiseFilterEnabled;
+    liveStateRef.current.noiseFilterEnabled = next;
+    setNoiseFilterEnabled(next);
+    audioMixerRef.current?.setNoiseFilterEnabled(next);
+  }, []);
+
+  const handleToggleCamera = useCallback(() => {
+    const state = liveStateRef.current;
+    const currentlyOn = state.cameraEnabled && state.hasLiveCamera;
+
+    if (currentlyOn) {
+      if (state.isRecording || state.countdown !== null) {
+        cameraStreamRef.current?.getVideoTracks().forEach((t) => {
+          t.enabled = false;
+        });
+        liveStateRef.current.cameraEnabled = false;
+        setCameraEnabled(false);
+        return;
+      }
+
+      stopMediaStream(cameraStreamRef.current);
+      cameraStreamRef.current = null;
+      if (cameraVideoRef.current) {
+        cameraVideoRef.current.srcObject = null;
+      }
+      liveStateRef.current.cameraEnabled = false;
+      liveStateRef.current.hasLiveCamera = false;
+      setCameraEnabled(false);
+      setHasLiveCamera(false);
+      compositorRef.current?.resetTemporalMask();
+      return;
+    }
+
+    liveStateRef.current.cameraEnabled = true;
+    setCameraEnabled(true);
+    const existingTrack = cameraStreamRef.current?.getVideoTracks()[0];
+    if (existingTrack && existingTrack.readyState === 'live') {
+      existingTrack.enabled = true;
+      liveStateRef.current.hasLiveCamera = true;
+      setHasLiveCamera(true);
+      return;
+    }
+
+    const needAudio = !(audioMixerRef.current?.hasMicAudio() ?? false);
+    void requestCameraAndMicInternal(needAudio, () => mountedRef.current);
+  }, [requestCameraAndMicInternal]);
+
+  const handleSelectVideoDevice = useCallback(
+    (deviceId: string) => {
+      setSelectedVideoId(deviceId);
+      void (async () => {
+        const spec = getResolutionConfig(liveStateRef.current.resolution);
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({
+            video: {
+              deviceId: { exact: deviceId },
+              width: { ideal: spec.width },
+              height: { ideal: spec.height },
+              frameRate: { ideal: 30 },
+            },
+            audio: false,
+          });
+          await attachCameraTracks(stream, () => mountedRef.current);
+        } catch {
+          // Keep active camera if switch fails
+        }
+      })();
+    },
+    [attachCameraTracks],
+  );
+
+  const handleCyclePipCorner = useCallback(() => {
+    setPipCorner((prev) => {
+      const idx = PIP_CORNERS.indexOf(prev);
+      return PIP_CORNERS[(idx + 1) % PIP_CORNERS.length];
     });
   }, []);
 
-  const handleDeleteTake = useCallback(async (id: string) => {
-    await deleteTake(id).catch(() => {});
-    setTakes((prev) => prev.filter((t) => t.id !== id));
+  const handleChangeBgMode = useCallback((nextMode: BackgroundMode) => {
+    setBgMode(nextMode);
+    setAiError(null);
+    compositorRef.current?.resetTemporalMask();
+
+    const state = liveStateRef.current;
+    if (
+      (nextMode === 'ai' || nextMode === 'image') &&
+      !state.activePlate &&
+      state.bgPlates.length > 0
+    ) {
+      const preferred =
+        state.bgPlates.find((p) => p.source === (nextMode === 'ai' ? 'ai' : 'upload')) ??
+        state.bgPlates[0];
+      if (preferred) {
+        setActivePlateId(preferred.id);
+      }
+    }
   }, []);
 
-  const handleUpdateTake = useCallback(async (take: RecordedTake) => {
-    await saveTake(take).catch(() => {});
-    setTakes((prev) => prev.map((t) => (t.id === take.id ? take : t)));
+  const handleSaveApiKey = useCallback((key: string) => {
+    const trimmed = key.trim();
+    saveGeminiApiKey(trimmed);
+    setApiKey(trimmed);
+    setAiError(null);
   }, []);
+
+  const handleClearApiKey = useCallback(() => {
+    clearGeminiApiKey();
+    setApiKey('');
+  }, []);
+
+  const handleCancelAi = useCallback(() => {
+    aiAbortRef.current?.abort();
+    aiAbortRef.current = null;
+    setIsGeneratingAi(false);
+  }, []);
+
+  const handleGenerateAi = useCallback(
+    (overrideKey?: string) => {
+      aiAbortRef.current?.abort();
+      const controller = new AbortController();
+      aiAbortRef.current = controller;
+
+      setIsGeneratingAi(true);
+      setAiError(null);
+
+      const state = liveStateRef.current;
+      const camVideo =
+        state.cameraEnabled &&
+        state.hasLiveCamera &&
+        isVideoReady(cameraVideoRef.current)
+          ? cameraVideoRef.current
+          : null;
+
+      void generateSceneMatchedBackground({
+        apiKey: overrideKey ?? apiKey,
+        prompt: aiPrompt,
+        model: aiModel,
+        video: camVideo,
+        signal: controller.signal,
+      })
+        .then((plate) => {
+          if (controller.signal.aborted || !mountedRef.current) {
+            revokeBackgroundPlate(plate);
+            return;
+          }
+          setBgPlates((prev) => [plate, ...prev]);
+          setActivePlateId(plate.id);
+          setBgMode('ai');
+          compositorRef.current?.resetTemporalMask();
+        })
+        .catch((err) => {
+          if (
+            controller.signal.aborted ||
+            (err instanceof Error && err.name === 'AbortError') ||
+            !mountedRef.current
+          ) {
+            return;
+          }
+          setAiError(
+            err instanceof Error
+              ? err.message
+              : 'Failed to generate AI studio background.',
+          );
+        })
+        .finally(() => {
+          if (aiAbortRef.current === controller) {
+            aiAbortRef.current = null;
+            if (mountedRef.current) {
+              setIsGeneratingAi(false);
+            }
+          }
+        });
+    },
+    [aiModel, aiPrompt, apiKey],
+  );
+
+  const handleUploadImage = useCallback((file: File) => {
+    if (!file.type.startsWith('image/')) {
+      setAiError('Select an image file (PNG, JPG, or WebP).');
+      return;
+    }
+
+    setAiError(null);
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      if (!mountedRef.current) {
+        URL.revokeObjectURL(url);
+        return;
+      }
+      const plate: BackgroundPlate = {
+        id: `upload-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        url,
+        prompt: file.name,
+        source: 'upload',
+        createdAt: Date.now(),
+        image: img,
+      };
+      setBgPlates((prev) => [plate, ...prev]);
+      setActivePlateId(plate.id);
+      setBgMode('image');
+      compositorRef.current?.resetTemporalMask();
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      if (mountedRef.current) {
+        setAiError('Failed to decode the selected image.');
+      }
+    };
+    img.src = url;
+  }, []);
+
+  const handleSelectPlate = useCallback((plate: BackgroundPlate) => {
+    setActivePlateId(plate.id);
+    compositorRef.current?.resetTemporalMask();
+  }, []);
+
+  const startActualRecording = useCallback(() => {
+    const canvas = previewCanvasRef.current;
+    const recorder = recorderRef.current;
+    const mixer = audioMixerRef.current;
+    if (!canvas || !recorder || !mixer) return;
+
+    liveStateRef.current.isRecording = true;
+    setRecordedWithMic(mixer.hasMicAudio() && !liveStateRef.current.micMuted);
+    setRecordedWithSystemAudio(mixer.hasSystemAudio());
+
+    renderFrame();
+    recorder.start({
+      canvas,
+      audioStream: mixer.getMixedStream(),
+      resolution: liveStateRef.current.resolution,
+      fps: 30,
+      onBackgroundTick: renderFrame,
+    });
+
+    setIsRecording(true);
+    setIsPaused(false);
+    setElapsedMs(0);
+  }, [renderFrame]);
+
+  const cancelCountdown = useCallback(() => {
+    clearCountdownTimers();
+    liveStateRef.current.countdown = null;
+    setCountdown(null);
+  }, [clearCountdownTimers]);
+
+  const canRecord =
+    captureMode === 'camera'
+      ? cameraEnabled && hasLiveCamera
+      : screenShared;
+
+  const handleRecordClick = useCallback(() => {
+    if (liveStateRef.current.isRecording) {
+      void stopRecording();
+      return;
+    }
+
+    if (liveStateRef.current.countdown !== null) {
+      cancelCountdown();
+      return;
+    }
+
+    if (!canRecord) return;
+
+    setOpenMenu('none');
+    void audioMixerRef.current?.ensureReady();
+
+    clearCountdownTimers();
+    liveStateRef.current.countdown = 3;
+    setCountdown(3);
+
+    const t1 = window.setTimeout(() => {
+      if (mountedRef.current) {
+        liveStateRef.current.countdown = 2;
+        setCountdown(2);
+      }
+    }, 1000);
+    const t2 = window.setTimeout(() => {
+      if (mountedRef.current) {
+        liveStateRef.current.countdown = 1;
+        setCountdown(1);
+      }
+    }, 2000);
+    const t3 = window.setTimeout(() => {
+      if (!mountedRef.current) return;
+      liveStateRef.current.countdown = null;
+      setCountdown(null);
+      startActualRecording();
+    }, 3000);
+
+    countdownTimersRef.current = [t1, t2, t3];
+  }, [canRecord, cancelCountdown, clearCountdownTimers, startActualRecording, stopRecording]);
+
+  const handleTogglePause = useCallback(() => {
+    const recorder = recorderRef.current;
+    if (!recorder || !recorder.isRecording) return;
+    if (recorder.isPaused) {
+      recorder.resume();
+      setIsPaused(false);
+    } else {
+      recorder.pause();
+      setIsPaused(true);
+    }
+  }, []);
+
+  const handleDownloadTake = useCallback((take: RecordedTake) => {
+    recorderRef.current?.downloadTake(take);
+  }, []);
+
+  const handleNewRecording = useCallback(() => {
+    setReviewTake((prev) => {
+      if (prev?.url.startsWith('blob:')) {
+        URL.revokeObjectURL(prev.url);
+      }
+      return null;
+    });
+  }, []);
+
+  // Cancel countdown on Escape key
+  useEffect(() => {
+    if (countdown === null) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        cancelCountdown();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [cancelCountdown, countdown]);
 
   return (
     <div className="studio-shell">
+      <video ref={cameraVideoRef} className="sr-video" playsInline muted autoPlay />
+      <video ref={screenVideoRef} className="sr-video" playsInline muted autoPlay />
+
       <TopBar
         captureMode={captureMode}
         onChangeMode={handleModeChange}
-        isLiveCamera={isLiveCamera}
-        isScreenShared={isScreenShared}
-        onToggleCameraSource={handleToggleCameraSource}
-        onStartScreenShare={handleStartScreenShare}
-        compareEnabled={compareSplit !== null}
-        onToggleCompare={() =>
-          setCompareSplit((prev) => (prev === null ? 0.5 : null))
-        }
-        teleprompterEnabled={teleprompter.enabled}
-        onToggleTeleprompter={() =>
-          setTeleprompter((prev) => ({ ...prev, enabled: !prev.enabled }))
-        }
-        takesCount={takes.length}
-        onOpenTakes={() => setShowTakesModal(true)}
-        onOpenSettings={() => setShowSettingsModal(true)}
+        resolution={resolution}
+        onChangeResolution={setResolution}
+        outputFormat={outputFormat}
+        isRecording={isRecording}
+        isPaused={isPaused}
+        isCountingDown={countdown !== null}
+        isReviewing={reviewTake !== null}
+        elapsedMs={elapsedMs}
       />
 
-      <main className="studio-workspace">
-        <div className="stage-column">
-          <StageCanvas
-            previewCanvasRef={previewCanvasRef}
-            captureMode={captureMode}
-            aspectPreset={aspectPreset}
-            cropRect={cropRect}
-            onChangeCrop={(next) => {
-              setCropRect(next);
-              if (aspectPreset !== 'custom' && captureMode === 'cutout-crop') {
-                setAspectPreset('custom');
-              }
-            }}
-            presenterLayout={presenterLayout}
-            onChangePresenterLayout={(patch) =>
-              setPresenterLayout((prev) => ({ ...prev, ...patch }))
-            }
-            compareSplit={compareSplit}
-            onChangeCompareSplit={setCompareSplit}
-            isRecording={isRecording}
-            isPaused={isPaused}
-            elapsedSec={elapsedSec}
-            countdownValue={countdownValue}
-            outputDims={outputDims}
-            fps={recordingSettings.fps}
-            segmentationEngineLabel={segEngineLabel}
-            teleprompter={teleprompter}
-            onUpdateTeleprompter={(patch) =>
-              setTeleprompter((prev) => ({ ...prev, ...patch }))
-            }
-          />
-
-          <TransportDock
-            isRecording={isRecording}
-            isPaused={isPaused}
-            isCountingDown={countdownValue !== null}
-            audioLevel={audioLevel}
-            audioSettings={audioSettings}
-            onUpdateAudio={(patch) =>
-              setAudioSettings((prev) => ({ ...prev, ...patch }))
-            }
-            aspectPreset={aspectPreset}
-            onChangeAspect={handleAspectChange}
-            recordingSettings={recordingSettings}
-            onUpdateRecording={(patch) =>
-              setRecordingSettings((prev) => ({ ...prev, ...patch }))
-            }
-            onToggleRecord={handleToggleRecord}
-            onTogglePause={handleTogglePause}
-            onAddMarker={handleAddMarker}
-            onCaptureSnapshot={handleCaptureSnapshot}
-          />
-        </div>
-
-        <InspectorPanel
+      <main className="studio-main">
+        <StageCanvas
+          previewCanvasRef={previewCanvasRef}
           captureMode={captureMode}
-          backgrounds={backgrounds}
-          activeBackgroundId={activeBgId}
-          onSelectBackground={handleSelectBackground}
-          onClearBackground={() => setActiveBgId('none')}
-          onUploadBackground={handleUploadBackground}
-          onGenerateAIBackground={handleGenerateAIBackground}
-          isGeneratingAI={isGeneratingAI}
-          aiError={aiError}
-          aiConfig={aiConfig}
-          blend={blend}
-          onUpdateBlend={(patch) => setBlend((prev) => ({ ...prev, ...patch }))}
-          onAutoBlend={handleAutoBlend}
-          ambientLight={ambientLight}
-          presenterLayout={presenterLayout}
-          onUpdatePresenterLayout={(patch) =>
-            setPresenterLayout((prev) => ({ ...prev, ...patch }))
+          pipCorner={pipCorner}
+          mirrorPreview={mirrorPreview}
+          cameraPermission={cameraPermission}
+          cameraEnabled={cameraEnabled}
+          hasLiveCamera={hasLiveCamera}
+          cameraError={cameraError}
+          screenShared={screenShared}
+          screenError={screenError}
+          countdown={countdown}
+          reviewTake={reviewTake}
+          recordedWithMic={recordedWithMic}
+          recordedWithSystemAudio={recordedWithSystemAudio}
+          onCyclePipCorner={handleCyclePipCorner}
+          onAllowCameraAndMic={() =>
+            void requestCameraAndMicInternal(true, () => mountedRef.current)
           }
-          recordingSettings={recordingSettings}
-          onUpdateRecording={(patch) =>
-            setRecordingSettings((prev) => ({ ...prev, ...patch }))
+          onAllowCameraOnly={() =>
+            void requestCameraAndMicInternal(false, () => mountedRef.current)
           }
-          audioSettings={audioSettings}
-          audioDevices={audioDevices}
-          onUpdateAudio={(patch) =>
-            setAudioSettings((prev) => ({ ...prev, ...patch }))
-          }
-          teleprompter={teleprompter}
-          onUpdateTeleprompter={(patch) =>
-            setTeleprompter((prev) => ({ ...prev, ...patch }))
-          }
+          onEnableCamera={handleToggleCamera}
+          onSwitchToScreen={() => handleModeChange('screen')}
+          onRequestScreen={() => void requestScreenShare()}
+          onDownloadTake={handleDownloadTake}
+          onNewRecording={handleNewRecording}
         />
+
+        {!reviewTake && (
+          <FloatingDock
+            captureMode={captureMode}
+            bgMode={bgMode}
+            pipCorner={pipCorner}
+            screenShared={screenShared}
+            cameraEnabled={cameraEnabled}
+            hasLiveCamera={hasLiveCamera}
+            canRecord={canRecord}
+            isRecording={isRecording}
+            isPaused={isPaused}
+            isCountingDown={countdown !== null}
+            micLevel={micLevel}
+            audioStatus={audioStatus}
+            noiseFilterEnabled={noiseFilterEnabled}
+            mirrorPreview={mirrorPreview}
+            audioDevices={audioDevices}
+            videoDevices={videoDevices}
+            selectedAudioId={selectedAudioId}
+            selectedVideoId={selectedVideoId}
+            openMenu={openMenu}
+            bgTriggerRef={bgTriggerRef}
+            onSetOpenMenu={setOpenMenu}
+            onToggleMicMute={handleToggleMicMute}
+            onSelectAudioDevice={handleSelectAudioDevice}
+            onToggleNoiseFilter={handleToggleNoiseFilter}
+            onToggleCamera={handleToggleCamera}
+            onSelectVideoDevice={handleSelectVideoDevice}
+            onToggleMirrorPreview={() => setMirrorPreview((prev) => !prev)}
+            onSwitchScreen={() => void requestScreenShare()}
+            onCyclePipCorner={handleCyclePipCorner}
+            onRecordClick={handleRecordClick}
+            onTogglePause={handleTogglePause}
+            backgroundPopover={
+              <BackgroundPopover
+                isOpen={openMenu === 'background'}
+                triggerRef={bgTriggerRef}
+                bgMode={bgMode}
+                onChangeBgMode={handleChangeBgMode}
+                blurStrength={blurStrength}
+                onChangeBlurStrength={setBlurStrength}
+                naturalBlend={naturalBlend}
+                onChangeNaturalBlend={setNaturalBlend}
+                depthBlur={depthBlur}
+                onChangeDepthBlur={setDepthBlur}
+                aiPrompt={aiPrompt}
+                onChangeAiPrompt={setAiPrompt}
+                aiModel={aiModel}
+                onChangeAiModel={setAiModel}
+                apiKey={apiKey}
+                onSaveApiKey={handleSaveApiKey}
+                onClearApiKey={handleClearApiKey}
+                isGenerating={isGeneratingAi}
+                aiError={aiError}
+                hasLiveCamera={cameraEnabled && hasLiveCamera}
+                bgPlates={bgPlates}
+                activePlateId={activePlateId}
+                onSelectPlate={handleSelectPlate}
+                onGenerateAi={handleGenerateAi}
+                onCancelAi={handleCancelAi}
+                onUploadImage={handleUploadImage}
+                onClose={() => setOpenMenu('none')}
+              />
+            }
+          />
+        )}
       </main>
-
-      {showTakesModal && (
-        <TakesLibraryModal
-          takes={takes}
-          ffmpegAvailable={ffmpegStatus.available}
-          onClose={() => setShowTakesModal(false)}
-          onDeleteTake={handleDeleteTake}
-          onUpdateTake={handleUpdateTake}
-        />
-      )}
-
-      {showSettingsModal && (
-        <SettingsModal
-          aiConfig={aiConfig}
-          onUpdateAIConfig={handleUpdateAIConfig}
-          ffmpegStatus={ffmpegStatus}
-          onClose={() => setShowSettingsModal(false)}
-        />
-      )}
-
-      {toast && <div className="toast-banner">{toast}</div>}
     </div>
   );
 }
