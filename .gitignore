@@ -1,0 +1,6 @@
+node_modules
+dist
+dist-ssr
+*.local
+public/mediapipe/wasm
+.DS_Store
