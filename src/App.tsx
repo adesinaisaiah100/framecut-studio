@@ -26,6 +26,7 @@ import { WebGLCompositor } from './engine/WebGLCompositor';
 import {
   DEFAULT_DEPTH_BLUR,
   DEFAULT_NATURAL_BLEND,
+  DEFAULT_QUALITY_PRESET,
   getResolutionConfig,
   type AudioCaptureStatus,
   type BackgroundMode,
@@ -35,6 +36,7 @@ import {
   type MediaDeviceSummary,
   type PermissionStateStatus,
   type PipCorner,
+  type QualityPreset,
   type RecordedTake,
   type ResolutionPreset,
 } from './types/studio';
@@ -124,6 +126,7 @@ export default function App() {
   const mountedRef = useRef(true);
 
   const [captureMode, setCaptureMode] = useState<CaptureMode>('camera');
+  const [quality, setQuality] = useState<QualityPreset>(DEFAULT_QUALITY_PRESET);
   const [resolution, setResolution] = useState<ResolutionPreset>('1080p');
   const [pipCorner, setPipCorner] = useState<PipCorner>('bottom-right');
 
@@ -181,6 +184,7 @@ export default function App() {
 
   const liveStateRef = useRef({
     captureMode,
+    quality,
     resolution,
     pipCorner,
     cameraEnabled,
@@ -205,6 +209,7 @@ export default function App() {
   useEffect(() => {
     liveStateRef.current = {
       captureMode,
+      quality,
       resolution,
       pipCorner,
       cameraEnabled,
@@ -693,10 +698,13 @@ export default function App() {
     if (reviewTake) return;
 
     let rafId = 0;
+    const FRAME_INTERVAL_MS = 32;
+    let lastRenderMs = -FRAME_INTERVAL_MS;
     let lastUiUpdate = 0;
 
     const tick = (now: number) => {
-      if (document.visibilityState === 'visible') {
+      if (document.visibilityState === 'visible' && now - lastRenderMs >= FRAME_INTERVAL_MS) {
+        lastRenderMs = now;
         renderFrame();
       }
 
@@ -1119,6 +1127,7 @@ export default function App() {
       canvas,
       audioStream: mixer.getMixedStream(),
       resolution: liveStateRef.current.resolution,
+      quality: liveStateRef.current.quality,
       fps: 30,
       onBackgroundTick: renderFrame,
     });
@@ -1229,6 +1238,8 @@ export default function App() {
       <TopBar
         captureMode={captureMode}
         onChangeMode={handleModeChange}
+        quality={quality}
+        onChangeQuality={setQuality}
         resolution={resolution}
         onChangeResolution={setResolution}
         outputFormat={outputFormat}

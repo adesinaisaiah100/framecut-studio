@@ -175,8 +175,6 @@ uniform float u_bgBokeh;
 uniform float u_lightWrap;
 uniform float u_colorMatch;
 uniform float u_spillSuppression;
-uniform float u_filmGrain;
-uniform float u_time;
 
 uniform vec3 u_bgAmbient;
 uniform float u_bgLuma;
@@ -184,12 +182,6 @@ uniform vec3 u_fgRoomColor;
 
 float luma(vec3 c) {
   return dot(c, vec3(0.299, 0.587, 0.114));
-}
-
-float hash12(vec2 p) {
-  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
-  p3 += dot(p3, p3.yzx + 33.33);
-  return fract((p3.x + p3.y) * p3.z);
 }
 
 vec3 screenBlend(vec3 base, vec3 blend) {
@@ -286,13 +278,6 @@ void main() {
 
   // Composite subject over virtual background
   vec3 comp = clamp(mix(bg, fg, alpha), 0.0, 1.0);
-
-  // 4. Unified Optical Sensor Grain across foreground and background
-  if (u_filmGrain > 0.005) {
-    float n = hash12(gl_FragCoord.xy + fract(u_time * 37.13) * 500.0) - 0.5;
-    float grainAmt = u_filmGrain * 0.042;
-    comp = clamp(comp + vec3(n * grainAmt), 0.0, 1.0);
-  }
 
   // Subtle cohesive studio vignette
   vec2 centered = v_uv - 0.5;
@@ -407,7 +392,7 @@ export function deriveBlendParams(naturalBlend: number): DerivedBlendParams {
     edgeFeather: 0.36 + nb * 0.20,
     spillSuppression: nb * 0.92,
     temporalSmooth: 0.58,
-    filmGrain: nb * 0.22,
+    filmGrain: 0,
     maskThreshold: 0.46,
   };
 }
@@ -1190,8 +1175,6 @@ export class WebGLCompositor {
     gl.uniform1f(comp.uniforms['u_lightWrap'], blend.lightWrap);
     gl.uniform1f(comp.uniforms['u_colorMatch'], blend.colorMatch);
     gl.uniform1f(comp.uniforms['u_spillSuppression'], blend.spillSuppression);
-    gl.uniform1f(comp.uniforms['u_filmGrain'], blend.filmGrain);
-    gl.uniform1f(comp.uniforms['u_time'], opts.timeSec ?? 0);
 
     gl.uniform3f(
       comp.uniforms['u_bgAmbient'],

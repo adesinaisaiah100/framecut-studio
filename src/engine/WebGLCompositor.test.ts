@@ -38,7 +38,7 @@ describe('WebGLCompositor geometry & blend math', () => {
     expect(br.width).toBeCloseTo(br.height * (16 / 9), -1);
   });
 
-  it('maps unified naturalBlend smoothly and clamps out-of-range values', () => {
+  it('maps unified naturalBlend smoothly, clamps out-of-range values, and disables filmGrain', () => {
     const low = deriveBlendParams(-0.5);
     expect(low.lightWrap).toBe(0);
     expect(low.colorMatch).toBe(0);
@@ -49,6 +49,10 @@ describe('WebGLCompositor geometry & blend math', () => {
     expect(def.lightWrap).toBeCloseTo(0.6375, 4);
     expect(def.colorMatch).toBeCloseTo(0.57, 4);
     expect(def.spillSuppression).toBeCloseTo(0.69, 4);
-    expect(def.filmGrain).toBeCloseTo(0.165, 4);
+    expect(def.filmGrain).toBe(0);
+
+    for (const blend of [-1, 0, 0.25, 0.5, 0.75, 1, 1.5]) {
+      expect(deriveBlendParams(blend).filmGrain).toBe(0);
+    }
   });
 });

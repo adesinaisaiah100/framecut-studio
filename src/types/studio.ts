@@ -4,6 +4,40 @@ export type BackgroundMode = 'off' | 'blur' | 'ai' | 'image';
 
 export type ResolutionPreset = '1080p' | '720p';
 
+export type QualityPreset = 'compact' | 'balanced' | 'studio';
+
+export const DEFAULT_QUALITY_PRESET: QualityPreset = 'balanced';
+
+export interface EncodingProfile {
+  width: number;
+  height: number;
+  videoBitrate: number;
+  audioBitrate: number;
+}
+
+export const ENCODING_PROFILES: Record<
+  ResolutionPreset,
+  Record<QualityPreset, EncodingProfile>
+> = {
+  '1080p': {
+    compact: { width: 1920, height: 1080, videoBitrate: 2_500_000, audioBitrate: 96_000 },
+    balanced: { width: 1920, height: 1080, videoBitrate: 4_000_000, audioBitrate: 128_000 },
+    studio: { width: 1920, height: 1080, videoBitrate: 7_500_000, audioBitrate: 160_000 },
+  },
+  '720p': {
+    compact: { width: 1280, height: 720, videoBitrate: 1_500_000, audioBitrate: 96_000 },
+    balanced: { width: 1280, height: 720, videoBitrate: 2_500_000, audioBitrate: 128_000 },
+    studio: { width: 1280, height: 720, videoBitrate: 4_500_000, audioBitrate: 160_000 },
+  },
+};
+
+export function getEncodingProfile(
+  resolution: ResolutionPreset,
+  quality: QualityPreset = DEFAULT_QUALITY_PRESET,
+): EncodingProfile {
+  return ENCODING_PROFILES[resolution][quality];
+}
+
 export interface ResolutionConfig {
   width: number;
   height: number;
@@ -11,8 +45,8 @@ export interface ResolutionConfig {
 }
 
 export const RESOLUTION_PRESETS: Record<ResolutionPreset, ResolutionConfig> = {
-  '1080p': { width: 1920, height: 1080, bitrate: 14_000_000 },
-  '720p': { width: 1280, height: 720, bitrate: 8_000_000 },
+  '1080p': { width: 1920, height: 1080, bitrate: 4_000_000 },
+  '720p': { width: 1280, height: 720, bitrate: 2_500_000 },
 };
 
 export function getResolutionConfig(preset: ResolutionPreset): ResolutionConfig {

@@ -1,8 +1,15 @@
-import type { CaptureMode, ResolutionPreset } from '../types/studio';
+import {
+  getEncodingProfile,
+  type CaptureMode,
+  type QualityPreset,
+  type ResolutionPreset,
+} from '../types/studio';
 
 interface TopBarProps {
   captureMode: CaptureMode;
   onChangeMode: (mode: CaptureMode) => void;
+  quality: QualityPreset;
+  onChangeQuality: (quality: QualityPreset) => void;
   resolution: ResolutionPreset;
   onChangeResolution: (resolution: ResolutionPreset) => void;
   outputFormat: 'MP4' | 'WebM';
@@ -19,7 +26,25 @@ const MODE_OPTIONS: Array<{ value: CaptureMode; label: string }> = [
   { value: 'screen-cam', label: 'Screen + Cam' },
 ];
 
+const QUALITY_OPTIONS: Array<{ value: QualityPreset; label: string }> = [
+  { value: 'compact', label: 'Compact' },
+  { value: 'balanced', label: 'Balanced' },
+  { value: 'studio', label: 'Studio' },
+];
+
 const RESOLUTION_OPTIONS: ResolutionPreset[] = ['1080p', '720p'];
+
+function getQualityTooltip(
+  label: string,
+  resolution: ResolutionPreset,
+  quality: QualityPreset,
+): string {
+  const profile = getEncodingProfile(resolution, quality);
+  const mbPerMin = Math.round(
+    ((profile.videoBitrate + profile.audioBitrate) * 60) / 8 / (1024 * 1024),
+  );
+  return `${label} (~${mbPerMin} MB/min)`;
+}
 
 function formatElapsed(ms: number): string {
   const totalSeconds = Math.max(0, Math.floor(ms / 1000));
@@ -37,6 +62,8 @@ function formatElapsed(ms: number): string {
 export function TopBar({
   captureMode,
   onChangeMode,
+  quality,
+  onChangeQuality,
   resolution,
   onChangeResolution,
   outputFormat,
@@ -104,6 +131,24 @@ export function TopBar({
       </div>
 
       <div className="topbar-right">
+        <div className="res-toggle quality-toggle" role="group" aria-label="Recording quality">
+          {QUALITY_OPTIONS.map((option) => {
+            const active = quality === option.value;
+            return (
+              <button
+                key={option.value}
+                type="button"
+                className={`res-pill-btn${active ? ' active' : ''}`}
+                aria-pressed={active}
+                disabled={controlsLocked}
+                title={getQualityTooltip(option.label, resolution, option.value)}
+                onClick={() => onChangeQuality(option.value)}
+              >
+                {option.label}
+              </button>
+            );
+          })}
+        </div>
         <div className="res-toggle" role="group" aria-label="Recording resolution">
           {RESOLUTION_OPTIONS.map((preset) => {
             const active = resolution === preset;

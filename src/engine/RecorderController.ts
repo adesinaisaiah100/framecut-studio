@@ -1,14 +1,18 @@
 import {
-  getResolutionConfig,
+  DEFAULT_QUALITY_PRESET,
+  getEncodingProfile,
+  type QualityPreset,
   type RecordedTake,
   type ResolutionPreset,
 } from '../types/studio';
 
 export const RECORDER_MIME_PRIORITY = [
   'video/mp4;codecs=avc1.640028,mp4a.40.2',
-  'video/mp4;codecs=avc1.42E01E,mp4a.40.2',
+  'video/mp4;codecs=avc1.4D4028,mp4a.40.2',
+  'video/mp4;codecs=avc1.42E028,mp4a.40.2',
   'video/mp4;codecs=avc1.640028,opus',
-  'video/mp4;codecs=avc1.42E01E,opus',
+  'video/mp4;codecs=avc1.4D4028,opus',
+  'video/mp4;codecs=avc1.42E028,opus',
   'video/mp4',
   'video/webm;codecs=vp9,opus',
   'video/webm;codecs=vp8,opus',
@@ -72,10 +76,14 @@ export interface CreatedMediaRecorder {
   extension: 'mp4' | 'webm';
 }
 
+interface ExtendedMediaRecorderOptions extends MediaRecorderOptions {
+  audioBitrateMode?: 'constant' | 'variable';
+}
+
 export function createMediaRecorderWithFallback(
   stream: MediaStream,
   videoBitsPerSecond: number,
-  audioBitsPerSecond = 192_000,
+  audioBitsPerSecond = 128_000,
   options?: MediaRecorderFactoryOptions,
 ): CreatedMediaRecorder {
   const RecorderCtor =
@@ -95,11 +103,13 @@ export function createMediaRecorderWithFallback(
 
   for (const mimeType of supportedMimes) {
     try {
-      const recorder = new RecorderCtor(stream, {
+      const recorderOptions: ExtendedMediaRecorderOptions = {
         mimeType,
         videoBitsPerSecond,
         audioBitsPerSecond,
-      });
+        audioBitrateMode: 'variable',
+      };
+      const recorder = new RecorderCtor(stream, recorderOptions);
       const resolvedMime = recorder.mimeType || mimeType;
       return {
         recorder,
@@ -137,6 +147,7 @@ export interface StartRecordingOptions {
   canvas: HTMLCanvasElement;
   audioStream?: MediaStream | null;
   resolution: ResolutionPreset;
+  quality?: QualityPreset;
   fps?: number;
   onBackgroundTick?: () => void;
 }
@@ -207,11 +218,18 @@ export class RecorderController {
       throw new Error('Recording is already in progress.');
     }
 
-    const { canvas, audioStream, resolution, fps = 30, onBackgroundTick } = options;
-    const spec = getResolutionConfig(resolution);
+    const {
+      canvas,
+      audioStream,
+      resolution,
+      quality = DEFAULT_QUALITY_PRESET,
+      fps = 30,
+      onBackgroundTick,
+    } = options;
+    const profile = getEncodingProfile(resolution, quality);
 
-    this.canvasWidth = canvas.width || spec.width;
-    this.canvasHeight = canvas.height || spec.height;
+    this.canvasWidth = canvas.width || profile.width;
+    this.canvasHeight = canvas.height || profile.height;
 
     const captureStream = canvas.captureStream(fps);
     this.captureStream = captureStream;
@@ -224,8 +242,8 @@ export class RecorderController {
 
     const created = createMediaRecorderWithFallback(
       combinedStream,
-      spec.bitrate,
-      192_000,
+      profile.videoBitrate,
+      profile.audioBitrate,
     );
 
     this.recorder = created.recorder;
@@ -246,7 +264,7 @@ export class RecorderController {
     };
 
     this.startBackgroundTicker(onBackgroundTick);
-    this.recorder.start(1000);
+    this.recorder.start();
   }
 
   public pause(): void {
